@@ -1,0 +1,151 @@
+"""Global settings, stored in data/settings.json next to the app.
+
+Values can also come from environment variables (DASHSCOPE_API_KEY, LLM_API_KEY,
+LLM_BASE_URL, LLM_MODEL). Anything saved from the web UI wins over defaults;
+environment variables only fill keys that are still empty.
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_dotenv() -> None:
+    """Minimal .env support (KEY=VALUE lines) without extra dependencies."""
+    f = ROOT / ".env"
+    if not f.exists():
+        return
+    for line in f.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+_load_dotenv()
+DATA_DIR = Path(os.getenv("WANJING_DATA_DIR") or (ROOT / "data")).resolve()
+PROJECTS_DIR = DATA_DIR / "projects"
+LIBRARY_DIR = DATA_DIR / "library"
+SETTINGS_FILE = DATA_DIR / "settings.json"
+
+for _d in (DATA_DIR, PROJECTS_DIR, LIBRARY_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
+
+DEFAULTS: dict = {
+    # ---- Alibaba Cloud Model Studio (百炼 / DashScope) ----
+    "dashscope_api_key": "",
+    "dashscope_region": "cn",          # cn = 北京 dashscope.aliyuncs.com, intl = 新加坡
+    "dashscope_base_url": "",          # optional override
+
+    # ---- LLM (any OpenAI-compatible endpoint; default = DashScope compatible mode) ----
+    "llm_base_url": "",                # empty -> {dashscope}/compatible-mode/v1
+    "llm_api_key": "",                 # empty -> dashscope_api_key
+    "llm_model": "qwen3.7-plus",
+    "llm_fallback_models": ["qwen3.6-plus", "qwen-plus"],
+    "vl_model": "qwen3-vl-plus",
+    "vl_fallback_models": ["qwen-vl-max"],
+
+    # ---- generation models ----
+    "image_model": "wan2.7-image-pro",     # t2i + i2i (up to 9 reference images)
+    "video_model": "wan2.7-i2v",           # first-frame image -> video (+ driving audio)
+    "r2v_model": "wan2.7-r2v",             # reference images -> video
+    "video_resolution": "720P",
+    "tts_model": "qwen3-tts-flash",
+    "narrator_voice": "Ethan",
+
+    # ---- behaviour ----
+    "media_mode": "auto",        # auto: real if a DashScope key exists, else mock; real; mock
+    "video_mode": "i2v",         # i2v | r2v | animatic (Ken-Burns from keyframes, free)
+    "dialogue_audio": "tts_drive",  # tts_drive: TTS drives lip-sync | overlay | native (model speaks)
+    "keyframe_review": False,    # QA agent checks keyframes against anchors with a VL model
+    "image_workers": 3,
+    "video_workers": 2,
+    "watermark": False,
+    "burn_subtitles": True,
+}
+
+SECRET_KEYS = ("dashscope_api_key", "llm_api_key")
+DEMO = False   # set by `python run.py --demo`
+_lock = threading.Lock()
+
+
+def load() -> dict:
+    data = dict(DEFAULTS)
+    if SETTINGS_FILE.exists():
+        try:
+            data.update(json.loads(SETTINGS_FILE.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    env_map = {
+        "dashscope_api_key": "DASHSCOPE_API_KEY",
+        "llm_api_key": "LLM_API_KEY",
+        "llm_base_url": "LLM_BASE_URL",
+        "llm_model": "LLM_MODEL",
+    }
+    for key, env in env_map.items():
+        if not data.get(key) and os.getenv(env):
+            data[key] = os.getenv(env)
+    return data
+
+
+def save(patch: dict) -> dict:
+    with _lock:
+        current = {}
+        if SETTINGS_FILE.exists():
+            try:
+                current = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                current = {}
+        for k, v in patch.items():
+            if k not in DEFAULTS:
+                continue
+            # The UI sends masked secrets back unchanged; ignore those.
+            if k in SECRET_KEYS and isinstance(v, str) and v.startswith("****"):
+                continue
+            current[k] = v
+        SETTINGS_FILE.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
+    return load()
+
+
+def public_view() -> dict:
+    s = load()
+    out = dict(s)
+    for k in SECRET_KEYS:
+        v = s.get(k) or ""
+        out[k] = ("****" + v[-4:]) if v else ""
+    out["_media_effective"] = media_mode(s)
+    out["_llm_ready"] = bool(llm_key(s)) or DEMO
+    out["_demo"] = DEMO
+    return out
+
+
+def dashscope_base(s: dict | None = None) -> str:
+    s = s or load()
+    if s.get("dashscope_base_url"):
+        return s["dashscope_base_url"].rstrip("/")
+    return "https://dashscope-intl.aliyuncs.com" if s.get("dashscope_region") == "intl" else "https://dashscope.aliyuncs.com"
+
+
+def llm_base(s: dict | None = None) -> str:
+    s = s or load()
+    return (s.get("llm_base_url") or f"{dashscope_base(s)}/compatible-mode/v1").rstrip("/")
+
+
+def llm_key(s: dict | None = None) -> str:
+    s = s or load()
+    return s.get("llm_api_key") or s.get("dashscope_api_key") or ""
+
+
+def media_mode(s: dict | None = None) -> str:
+    s = s or load()
+    if DEMO:
+        return "mock"
+    m = s.get("media_mode", "auto")
+    if m == "auto":
+        return "real" if s.get("dashscope_api_key") else "mock"
+    return m

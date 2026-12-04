@@ -1,0 +1,22 @@
+[project]
+name = "wanjing-agent-local"
+version = "0.1.0"
+description = "Unofficial local replica of WonderClip (万镜一刻) Agent mode: chat-driven multi-agent AI video creation on Alibaba Cloud Qwen + Wan"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Leo Chen" }]
+requires-python = ">=3.10"
+dependencies = [
+  "fastapi>=0.110", "uvicorn>=0.29", "python-multipart>=0.0.9", "openai>=1.30",
+  "requests>=2.31", "pillow>=10.0", "imageio-ffmpeg>=0.5",
+]
+keywords = ["ai-video", "agent", "multi-agent", "storyboard", "qwen", "wan", "dashscope", "short-drama"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "httpx>=0.27", "pyflakes>=3.0"]
+
+[project.urls]
+Homepage = "https://github.com/leochen0109/wanjing-agent-local"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

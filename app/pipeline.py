@@ -1,0 +1,703 @@
+"""Production steps. Every step reads/writes the project through store.edit() so the UI
+(which polls project.json) always sees live status. Steps are idempotent: already-done
+items are skipped unless force=True."""
+from __future__ import annotations
+
+import math
+import shutil
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Callable
+
+from . import media, settings, store
+from .agents import crew
+from .agents import skills as sk
+from .providers.dashscope import DashScope, VOICES
+
+Progress = Callable[[int, int, str], None]
+
+
+def _noop(done, total, label):  # noqa: D401
+    pass
+
+
+class Cancelled(Exception):
+    pass
+
+
+def _check(pid):
+    if store.runtime(pid).get("cancel"):
+        raise Cancelled()
+
+
+# ====================================================================== media backend
+class Media:
+    """Real DashScope generation, or a free local mock with the same interface."""
+
+    def __init__(self, pid: str):
+        self.pid = pid
+        self.s = settings.load()
+        self.mode = settings.media_mode(self.s)
+        self.ds = DashScope(self.s) if self.mode == "real" else None
+
+    def cancelled(self) -> bool:
+        return bool(store.runtime(self.pid).get("cancel"))
+
+    def image(self, prompt: str, out: Path, size: str, refs: list[Path] | None = None, negative: str = "",
+              title: str = "", mock_text: str = "") -> Path:
+        if self.ds:
+            return self.ds.image(prompt, out, size=size, refs=refs, negative=negative, cancelled=self.cancelled)
+        w, h = (int(x) for x in size.split("*"))
+        scale = 1280 / max(w, h)
+        return media.placeholder_image(out, title or "画面", mock_text or prompt[:160],
+                                       (int(w * scale) // 2 * 2, int(h * scale) // 2 * 2), refs=refs)
+
+    def tts(self, text: str, out: Path, voice: str) -> Path:
+        if self.ds:
+            return self.ds.tts(text, out, voice=voice)
+        return media.silent_wav(out, max(1.2, len(text) * 0.23))
+
+    def video(self, prompt: str, out: Path, *, mode: str, image: Path | None, refs: list[Path], audio: Path | None,
+              duration: int, aspect: str, negative: str, movement: str) -> tuple[Path, bool]:
+        """Returns (path, is_real_model_output)."""
+        if self.ds and mode != "animatic":
+            return self.ds.video(prompt, out, mode=mode, image=image, refs=refs, audio=audio, duration=duration,
+                                 ratio=aspect, negative=negative, cancelled=self.cancelled), True
+        if image is None:
+            raise RuntimeError("没有首帧图，无法做动态分镜")
+        return media.animatic(image, out, duration, media.frame_size(aspect), movement), False
+
+
+# ====================================================================== helpers
+def _style(p: dict) -> tuple[str, str]:
+    st = p["settings"]
+    pos, neg = st.get("style_prompt", ""), st.get("negative_prompt", "")
+    if not pos and st.get("style_id"):
+        s = sk.style(st["style_id"])
+        if s:
+            pos, neg = s["positive_prompt"], s["negative_prompt"]
+    return pos, neg
+
+
+def anchor_by_name(p: dict, name: str) -> dict | None:
+    if not name:
+        return None
+    for a in p["anchors"]:
+        if a["name"] == name:
+            return a
+    for a in p["anchors"]:   # tolerant match: "林夏" vs "林夏(婚纱)"
+        if name in a["name"] or a["name"] in name:
+            return a
+    return None
+
+
+def shot_anchors(p: dict, shot: dict) -> list[dict]:
+    out, seen = [], set()
+    for n in (shot.get("characters") or []) + [shot.get("scene")] + (shot.get("props") or []):
+        a = anchor_by_name(p, n)
+        if a and a["id"] not in seen:
+            out.append(a)
+            seen.add(a["id"])
+    return out
+
+
+def _set_anchor(pid, aid, **kw):
+    with store.edit(pid) as p:
+        for a in p["anchors"]:
+            if a["id"] == aid:
+                a.update(kw)
+
+
+def _set_shot(pid, sid, **kw):
+    with store.edit(pid) as p:
+        for s in p["shots"]:
+            if s["id"] == sid:
+                s.update(kw)
+
+
+def _status(obj: dict, key: str, value: str, err: str = "") -> None:
+    obj.setdefault("status", {})[key] = value
+    if err:
+        obj.setdefault("errors", {})[key] = err[:400]
+    elif key in obj.get("errors", {}):
+        obj["errors"].pop(key, None)
+
+
+def _parallel(pid: str, items: list, fn, workers: int, progress: Progress, label: str) -> list[str]:
+    errors: list[str] = []
+    total = len(items)
+    if not total:
+        return errors
+    done = 0
+    progress(0, total, label)
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futs = {ex.submit(fn, it): it for it in items}
+        for f in as_completed(futs):
+            done += 1
+            try:
+                f.result()
+            except Cancelled:
+                errors.append("已取消")
+            except Exception as e:  # noqa: BLE001
+                errors.append(str(e)[:300])
+                traceback.print_exc()
+            progress(done, total, label)
+    return errors
+
+
+# ====================================================================== 1. script
+def apply_script(pid: str, data: dict) -> dict:
+    with store.edit(pid) as p:
+        p["script"] = data
+        if data.get("title"):
+            p["title"] = data["title"]
+        st = p["settings"]
+        if not st.get("style_id") and not st.get("style_prompt") and data.get("style_suggestion"):
+            s = sk.style(str(data["style_suggestion"]).split("(")[0].strip())
+            if s:
+                st["style_id"], st["style_name"] = s["id"], s["name_zh"]
+                st["style_prompt"], st["negative_prompt"] = s["positive_prompt"], s["negative_prompt"]
+        return p["script"]
+
+
+# ====================================================================== 2. anchors
+_PREFIX = {"character": "char", "scene": "scene", "prop": "prop"}
+
+
+def _default_voice(p: dict, gender: str) -> str:
+    used = {a.get("voice") for a in p["anchors"] if a.get("voice")}
+    for v in VOICES:
+        if (not gender or v["gender"] == gender) and v["id"] not in used:
+            return v["id"]
+    return "Cherry" if gender == "female" else "Ethan"
+
+
+def apply_anchors(pid: str, data: dict) -> list[dict]:
+    with store.edit(pid) as p:
+        remove = set(data.get("remove") or [])
+        p["anchors"] = [a for a in p["anchors"] if a.get("locked") or a["name"] not in remove]
+        for item in data.get("anchors") or []:
+            typ = item.get("type") if item.get("type") in _PREFIX else "prop"
+            name = (item.get("name") or "").strip()
+            if not name:
+                continue
+            ex = next((a for a in p["anchors"] if a["name"] == name), None)
+            if ex:
+                if ex.get("locked"):
+                    continue
+                changed = (item.get("visual_prompt") or "") != (ex.get("visual_prompt") or "")
+                ex.update({k: item[k] for k in ("description", "visual_prompt", "gender", "age", "voice") if item.get(k)})
+                if changed and ex.get("image") and not ex.get("uploaded"):
+                    _status(ex, "image", "stale")
+                continue
+            n = sum(1 for a in p["anchors"] if a["type"] == typ) + 1
+            aid = f"{_PREFIX[typ]}_{n}"
+            while any(a["id"] == aid for a in p["anchors"]):
+                n += 1
+                aid = f"{_PREFIX[typ]}_{n}"
+            a = {"id": aid, "type": typ, "name": name, "description": item.get("description", ""),
+                 "visual_prompt": item.get("visual_prompt") or item.get("description", ""),
+                 "gender": item.get("gender", ""), "age": item.get("age", ""), "image": "", "locked": False,
+                 "status": {"image": "pending"}}
+            if typ == "character":
+                valid = {v["id"] for v in VOICES}
+                a["voice"] = item.get("voice") if item.get("voice") in valid else _default_voice(p, item.get("gender", ""))
+            p["anchors"].append(a)
+        return p["anchors"]
+
+
+def anchor_prompt(p: dict, a: dict) -> str:
+    pos, _ = _style(p)
+    look = a.get("visual_prompt") or a.get("description")
+    if a["type"] == "character":
+        body = (f"角色设定图（character sheet），同一个角色【{a['name']}】的全身正面、侧面、背面三视图，左侧加一张面部特写。"
+                f"{look}。纯白色背景，均匀柔光，服装与发型在各视图中完全一致，无文字，无水印。")
+    elif a["type"] == "scene":
+        body = f"场景设定图（空镜，无人物）：【{a['name']}】。{look}。电影感构图，展示完整空间结构与关键陈设。"
+    else:
+        body = f"道具设定图：【{a['name']}】。{look}。居中特写，干净的浅灰色背景，展示完整造型与材质细节，无文字。"
+    return f"{body}\n画风：{pos}" if pos else body
+
+
+def render_anchors(pid: str, ids: list[str] | None = None, force: bool = False, progress: Progress = _noop) -> dict:
+    p = store.get(pid)
+    m = Media(pid)
+    todo = [a for a in p["anchors"] if (not ids or a["id"] in ids or a["name"] in ids)
+            and (force or not a.get("image") or a.get("status", {}).get("image") in ("stale", "failed"))
+            and not (a.get("uploaded") and not force)]
+    _, neg = _style(p)
+
+    def one(a):
+        _check(pid)
+        _set_anchor(pid, a["id"], status={**a.get("status", {}), "image": "running"})
+        try:
+            kind = a["type"] if a["type"] in ("character", "prop") else "frame"
+            out = store.project_dir(pid) / "anchors" / f"{a['id']}_{int(time.time())}.png"
+            refs = [store.abspath(pid, a["upload"])] if a.get("upload") else None
+            prompt = anchor_prompt(p, a)
+            if refs:
+                prompt = "参考图1中的主体，保持其外观特征不变。\n" + prompt
+            m.image(prompt, out, media.image_size_param(p["settings"]["aspect"], kind), refs=refs, negative=neg,
+                    title=f"{a['name']} · {'角色' if a['type']=='character' else '场景' if a['type']=='scene' else '道具'}",
+                    mock_text=a.get("visual_prompt") or a.get("description", ""))
+            with store.edit(pid) as pp:
+                for x in pp["anchors"]:
+                    if x["id"] == a["id"]:
+                        x["image"] = store.rel(pid, out)
+                        x.setdefault("history", []).append(x["image"])
+                        _status(x, "image", "done")
+        except Exception as e:  # noqa: BLE001
+            with store.edit(pid) as pp:
+                for x in pp["anchors"]:
+                    if x["id"] == a["id"]:
+                        _status(x, "image", "failed", str(e))
+            raise
+
+    errs = _parallel(pid, todo, one, m.s.get("image_workers", 3), progress, "主体设定图")
+    return {"rendered": len(todo) - len(errs), "failed": len(errs), "errors": errs[:3], "mode": m.mode}
+
+
+# ====================================================================== 3. storyboard
+def apply_storyboard(pid: str, data: dict, prompts: dict[str, dict] | None = None) -> list[dict]:
+    with store.edit(pid) as p:
+        old = {s["id"]: s for s in p["shots"]}
+        new = []
+        for i, raw in enumerate(data.get("shots") or [], 1):
+            keep = old.get(raw.get("keep_id") or "")
+            sid = f"S{i:02d}"
+            shot = dict(keep) if keep else {"status": {}}
+            shot.update({
+                "id": sid, "scene": raw.get("scene", ""), "characters": raw.get("characters") or [],
+                "props": raw.get("props") or [], "shot_size": raw.get("shot_size", "中景"), "angle": raw.get("angle", "平视"),
+                "movement": raw.get("movement", "固定"),
+                "duration": int(max(2, min(15, round(float(raw.get("duration") or 5))))),
+                "action": raw.get("action", ""), "dialogue": raw.get("dialogue") or "", "speaker": raw.get("speaker") or "",
+                "narration": raw.get("narration") or "", "transition": raw.get("transition") or "切",
+            })
+            if keep and keep["id"] != sid:
+                shot["_was"] = keep["id"]
+            new.append(shot)
+        p["shots"] = new
+        p["output"] = {**p.get("output", {}), "stale": True}
+        shots = p["shots"]
+    if prompts is None:
+        need = [s for s in shots if not s.get("image_prompt")]
+        prompts = crew.engineer_prompts(store.get(pid), need) if need else {}
+    with store.edit(pid) as p:
+        for s in p["shots"]:
+            pr = prompts.get(s["id"])
+            if pr:
+                if pr.get("image_prompt") and pr["image_prompt"] != s.get("image_prompt"):
+                    s["image_prompt"] = pr["image_prompt"]
+                    if s.get("keyframe"):
+                        _status(s, "keyframe", "stale")
+                if pr.get("video_prompt"):
+                    s["video_prompt"] = pr["video_prompt"]
+            s.pop("_was", None)
+            s.setdefault("image_prompt", s.get("action", ""))
+            s.setdefault("video_prompt", s.get("action", ""))
+        return p["shots"]
+
+
+def keyframe_prompt(p: dict, shot: dict, anchors: list[dict], fix: str = "") -> str:
+    pos, _ = _style(p)
+    refs = [a for a in anchors if a.get("image")]
+    kinds = {"character": "角色", "scene": "场景", "prop": "道具"}
+    lines = []
+    if refs:
+        lines.append("参考图说明：" + "；".join(f"图{i}是{kinds[a['type']]}【{a['name']}】" for i, a in enumerate(refs, 1)) +
+                     "。画面中的角色、场景、道具必须与对应参考图外观保持一致（脸、发型、服装、配色）。")
+    lines.append(f"画面（{shot.get('shot_size')}，{shot.get('angle')}）：{shot.get('image_prompt') or shot.get('action')}")
+    if fix:
+        lines.append(f"修正：{fix}")
+    lines.append(f"画幅 {p['settings']['aspect']}，电影级构图，画面中不要出现字幕和水印。")
+    if pos:
+        lines.append(f"画风：{pos}")
+    return "\n".join(lines)
+
+
+def render_keyframes(pid: str, ids: list[str] | None = None, force: bool = False, progress: Progress = _noop,
+                     review: bool | None = None) -> dict:
+    p = store.get(pid)
+    m = Media(pid)
+    review = m.s.get("keyframe_review") if review is None else review
+    # make sure anchors exist first
+    missing = [a["id"] for a in p["anchors"] if not a.get("image")]
+    if missing:
+        render_anchors(pid, missing, progress=progress)
+        p = store.get(pid)
+    todo = [s for s in p["shots"] if (not ids or s["id"] in ids)
+            and (force or not s.get("keyframe") or s.get("status", {}).get("keyframe") in ("stale", "failed"))]
+    _, neg = _style(p)
+
+    def one(shot):
+        _check(pid)
+        _set_shot(pid, shot["id"], status={**shot.get("status", {}), "keyframe": "running"})
+        pp = store.get(pid)
+        anchors = shot_anchors(pp, shot)
+        refs = [store.abspath(pid, a["image"]) for a in anchors if a.get("image")]
+        try:
+            fix = ""
+            for attempt in range(2 if (review and m.mode == "real") else 1):
+                out = store.project_dir(pid) / "keyframes" / f"{shot['id']}_{int(time.time()*1000)}.png"
+                m.image(keyframe_prompt(pp, shot, anchors, fix), out, media.image_size_param(pp["settings"]["aspect"]),
+                        refs=refs[:9], negative=neg, title=f"{shot['id']} · {shot.get('shot_size','')} · {shot.get('movement','')}",
+                        mock_text=shot.get("action", "") + (f"\n{shot.get('speaker')}：{shot.get('dialogue')}" if shot.get("dialogue") else ""))
+                qa = None
+                if review and m.mode == "real" and refs:
+                    try:
+                        qa = crew.review_keyframe(str(out), [str(r) for r in refs], [a["name"] for a in anchors if a.get("image")], shot.get("action", ""))
+                    except Exception:
+                        qa = None
+                if not qa or int(qa.get("score", 10)) >= 7 or attempt == 1:
+                    break
+                fix = qa.get("fix") or "；".join(qa.get("issues", []))
+            with store.edit(pid) as px:
+                for s in px["shots"]:
+                    if s["id"] == shot["id"]:
+                        s["keyframe"] = store.rel(pid, out)
+                        s.setdefault("history", []).append(s["keyframe"])
+                        if qa:
+                            s["qa"] = qa
+                        _status(s, "keyframe", "done")
+                        if s.get("video"):
+                            _status(s, "video", "stale")
+        except Exception as e:  # noqa: BLE001
+            with store.edit(pid) as px:
+                for s in px["shots"]:
+                    if s["id"] == shot["id"]:
+                        _status(s, "keyframe", "failed", str(e))
+            raise
+
+    errs = _parallel(pid, todo, one, m.s.get("image_workers", 3), progress, "分镜首帧")
+    return {"rendered": len(todo) - len(errs), "failed": len(errs), "errors": errs[:3], "mode": m.mode}
+
+
+# ====================================================================== 4. voice
+def _voice_for(p: dict, shot: dict, narration: bool) -> str:
+    s = settings.load()
+    if narration:
+        if p["settings"].get("narrative_mode") == "first_person":
+            lead = next((a for a in p["anchors"] if a["type"] == "character" and a.get("voice")), None)
+            if lead:
+                return lead["voice"]
+        v = p["settings"].get("narrator_voice") or s.get("narrator_voice", "Ethan")
+        used = {a.get("voice") for a in p["anchors"] if a["type"] == "character"}
+        if v in used and not p["settings"].get("narrator_voice"):
+            v = next((x["id"] for x in VOICES if x["id"] not in used and x["id"] in ("Kai", "Neil", "Eldric Sage", "Elias", "Maia")), v)
+        return v
+    a = anchor_by_name(p, shot.get("speaker", ""))
+    return (a or {}).get("voice") or "Cherry"
+
+
+def synth_voices(pid: str, ids: list[str] | None = None, force: bool = False, progress: Progress = _noop) -> dict:
+    p = store.get(pid)
+    m = Media(pid)
+    todo = []
+    for s in p["shots"]:
+        if ids and s["id"] not in ids:
+            continue
+        if s.get("dialogue") and (force or not s.get("audio")):
+            todo.append((s, "dialogue"))
+        if s.get("narration") and (force or not s.get("narr_audio")):
+            todo.append((s, "narration"))
+
+    def one(item):
+        shot, kind = item
+        _check(pid)
+        text = shot["dialogue"] if kind == "dialogue" else shot["narration"]
+        voice = _voice_for(p, shot, kind == "narration")
+        out = store.project_dir(pid) / "audio" / f"{shot['id']}_{kind}_{int(time.time()*1000)}.wav"
+        m.tts(text, out, voice)
+        dur = media.wav_duration(out)
+        field = "audio" if kind == "dialogue" else "narr_audio"
+        with store.edit(pid) as px:
+            for s in px["shots"]:
+                if s["id"] == shot["id"]:
+                    s[field] = store.rel(pid, out)
+                    s[field + "_len"] = round(dur, 2)
+                    other = s.get("narr_audio_len", 0) if kind == "dialogue" else s.get("audio_len", 0)
+                    need = math.ceil(dur + (other + 0.2 if other else 0) + 0.6)
+                    if need > s["duration"]:
+                        s["duration"] = min(15, need)
+                    _status(s, "audio", "done")
+                    if kind == "dialogue" and s.get("video") and s.get("video_has_voice"):
+                        _status(s, "video", "stale")
+
+    errs = _parallel(pid, todo, one, 4, progress, "配音")
+    return {"lines": len(todo) - len(errs), "failed": len(errs), "errors": errs[:3]}
+
+
+# ====================================================================== 5. video
+def render_videos(pid: str, ids: list[str] | None = None, force: bool = False, progress: Progress = _noop,
+                  mode: str | None = None) -> dict:
+    s0 = settings.load()
+    mode = mode or s0.get("video_mode", "i2v")
+    p = store.get(pid)
+    if mode in ("i2v", "animatic"):
+        need_kf = [s["id"] for s in p["shots"] if (not ids or s["id"] in ids) and not s.get("keyframe")]
+        if need_kf:
+            render_keyframes(pid, need_kf, progress=progress)
+    drive = s0.get("dialogue_audio", "tts_drive")
+    if drive in ("tts_drive", "overlay"):
+        need_v = [s["id"] for s in p["shots"] if (not ids or s["id"] in ids) and
+                  ((s.get("dialogue") and not s.get("audio")) or (s.get("narration") and not s.get("narr_audio")))]
+        if need_v:
+            synth_voices(pid, need_v, progress=progress)
+    p = store.get(pid)
+    m = Media(pid)
+    todo = [s for s in p["shots"] if (not ids or s["id"] in ids)
+            and (force or not s.get("video") or s.get("status", {}).get("video") in ("stale", "failed"))]
+    _, neg = _style(p)
+    aspect = p["settings"]["aspect"]
+
+    def one(shot):
+        _check(pid)
+        _set_shot(pid, shot["id"], status={**shot.get("status", {}), "video": "running"})
+        pp = store.get(pid)
+        shot_now = next(x for x in pp["shots"] if x["id"] == shot["id"])
+        anchors = shot_anchors(pp, shot_now)
+        kf = store.abspath(pid, shot_now["keyframe"]) if shot_now.get("keyframe") else None
+        refs = [store.abspath(pid, a["image"]) for a in anchors if a.get("image")]
+        prompt = (shot_now.get("video_prompt") or shot_now.get("action", "")) + f" 镜头运动：{shot_now.get('movement', '固定')}。"
+        if mode == "r2v" and refs:
+            prompt = "；".join(f"图{i}是【{a['name']}】" for i, a in enumerate([a for a in anchors if a.get('image')], 1)) + "。" + prompt
+        audio = None
+        has_voice = False
+        if shot_now.get("dialogue"):
+            if drive == "tts_drive" and shot_now.get("audio") and mode == "i2v":
+                audio = store.abspath(pid, shot_now["audio"])
+                has_voice = True
+            elif drive == "native":
+                prompt += f" 【{shot_now.get('speaker','')}】说：“{shot_now['dialogue']}”"
+                has_voice = True
+        dur = shot_now["duration"]
+        out = store.project_dir(pid) / "videos" / f"{shot['id']}_{int(time.time()*1000)}.mp4"
+        if audio is not None:
+            alen = shot_now.get("audio_len") or media.wav_duration(audio)
+            dur = int(min(15, max(dur, math.ceil(alen + 0.6))))
+            if m.mode == "real":
+                audio = media.pad_audio(audio, store.project_dir(pid) / "audio" / f"{shot['id']}_drive.wav",
+                                        min_sec=max(3.0, min(dur, alen + 0.5)))
+        try:
+            try:
+                fallback_err = ""
+                try:
+                    path, real = m.video(prompt, out, mode=mode, image=kf, refs=refs, audio=audio, duration=dur,
+                                         aspect=aspect, negative=neg, movement=shot_now.get("movement", ""))
+                except Cancelled:
+                    raise
+                except Exception as e_audio:  # noqa: BLE001
+                    if audio is None:
+                        raise
+                    # driving audio rejected -> generate silently, the TTS is mixed in at assembly
+                    has_voice = False
+                    fallback_err = f"音频驱动失败，已改为后期配音：{str(e_audio)[:120]}"
+                    path, real = m.video(prompt, out, mode=mode, image=kf, refs=refs, audio=None, duration=dur,
+                                         aspect=aspect, negative=neg, movement=shot_now.get("movement", ""))
+            except Cancelled:
+                raise
+            except Exception as e:  # noqa: BLE001 - keep the film assemblable
+                if not kf:
+                    raise
+                fallback_err = f"视频模型失败，已用动态分镜代替：{e}"
+                path, real = media.animatic(kf, out, dur, media.frame_size(aspect), shot_now.get("movement", "")), False
+            with store.edit(pid) as px:
+                for s in px["shots"]:
+                    if s["id"] == shot["id"]:
+                        s["video"] = store.rel(pid, path)
+                        s["video_real"] = real
+                        s["video_has_voice"] = bool(real and has_voice)
+                        s.setdefault("history_video", []).append(s["video"])
+                        _status(s, "video", "done", fallback_err)
+                px["output"] = {**px.get("output", {}), "stale": True}
+        except Exception as e:  # noqa: BLE001
+            with store.edit(pid) as px:
+                for s in px["shots"]:
+                    if s["id"] == shot["id"]:
+                        _status(s, "video", "failed", str(e))
+            raise
+
+    errs = _parallel(pid, todo, one, m.s.get("video_workers", 2), progress, "镜头视频")
+    return {"rendered": len(todo) - len(errs), "failed": len(errs), "errors": errs[:3], "mode": m.mode if mode != "animatic" else "animatic"}
+
+
+# ====================================================================== 6. assemble
+def assemble(pid: str, subtitles: bool | None = None, progress: Progress = _noop) -> dict:
+    s0 = settings.load()
+    subtitles = s0.get("burn_subtitles", True) if subtitles is None else subtitles
+    p = store.get(pid)
+    if not p["shots"]:
+        raise RuntimeError("还没有分镜")
+    size = media.frame_size(p["settings"]["aspect"])
+    d = store.project_dir(pid) / "render"
+    d.mkdir(exist_ok=True)
+    clips, srt, t = [], [], 0.0
+    n = len(p["shots"])
+    for i, shot in enumerate(p["shots"]):
+        _check(pid)
+        progress(i, n, "合成成片")
+        src = store.abspath(pid, shot["video"]) if shot.get("video") else None
+        if not src or not src.exists():
+            kf = store.abspath(pid, shot["keyframe"]) if shot.get("keyframe") else None
+            if not kf or not kf.exists():
+                kf = media.placeholder_image(d / f"ph_{shot['id']}.jpg", shot["id"], shot.get("action", ""), size, "缺少画面")
+            src = media.animatic(kf, d / f"anim_{shot['id']}.mp4", shot["duration"], size, shot.get("movement", ""))
+        voices = []
+        dlg_len = narr_len = 0.0
+        if shot.get("audio") and not shot.get("video_has_voice"):
+            voices.append((store.abspath(pid, shot["audio"]), 0.2))
+            dlg_len = shot.get("audio_len", 0)
+        if shot.get("narr_audio"):
+            delay = 0.2 + (dlg_len + 0.2 if voices else 0)
+            voices.append((store.abspath(pid, shot["narr_audio"]), delay))
+            narr_len = shot.get("narr_audio_len", 0)
+        dur = max(float(shot["duration"]), dlg_len + narr_len + 0.6)
+        if shot.get("video_has_voice") and shot.get("video_real"):
+            dur = max(dur, media.probe(src)["duration"])
+        native_vol = 1.0 if shot.get("video_has_voice") else (0.3 if voices else 0.8)
+        # timed subtitles: dialogue first, then narration (matches the voice track order)
+        subs, srt_items = [], []
+        cursor = 0.2
+        if shot.get("dialogue"):
+            dl = shot.get("audio_len") or max(1.5, len(shot["dialogue"]) * 0.25)
+            end = cursor + dl if shot.get("narration") else dur - 0.05
+            srt_items.append((shot["dialogue"], cursor, end))
+            cursor = end + 0.2
+        if shot.get("narration"):
+            srt_items.append((shot["narration"], cursor if shot.get("dialogue") else 0.2, dur - 0.05))
+        if subtitles:
+            for k, (txt, st_, en_) in enumerate(srt_items):
+                subs.append((media.subtitle_png(txt, size, d / f"sub_{shot['id']}_{k}.png"), st_, en_))
+        tr = shot.get("transition") or ""
+        clip = d / f"clip_{shot['id']}.mp4"
+        media.build_clip(video=src, out=clip, size=size, duration=round(dur, 2), voices=voices,
+                         native_volume=native_vol, subtitles=subs,
+                         fade_in=(i == 0 or any(k in tr for k in ("淡入", "叠化", "fade"))),
+                         fade_out=(i == n - 1 or "淡出" in tr))
+        clips.append(clip)
+        for txt, st_, en_ in srt_items:
+            srt.append(f"{len(srt)+1}\n{media.srt_time(t + st_)} --> {media.srt_time(t + en_)}\n{txt}\n")
+        t += dur
+    progress(n, n, "合成成片")
+    stamp = time.strftime("%H%M%S")
+    final = d / f"final_{stamp}.mp4"
+    bgm = store.abspath(pid, p["bgm"]) if p.get("bgm") else None
+    media.concat(clips, final, bgm=bgm if bgm and bgm.exists() else None)
+    srt_path = d / f"final_{stamp}.srt"
+    srt_path.write_text("\n".join(srt), encoding="utf-8")
+    cover = d / f"cover_{stamp}.jpg"
+    try:
+        media.extract_frame(final, cover, at=min(1.0, t / 3))
+    except Exception:
+        cover = None
+    for old in list(d.glob("final_*")) + list(d.glob("cover_*")):
+        if old.stem.split("_")[-1] != stamp:
+            try:
+                old.unlink()
+            except Exception:
+                pass
+    with store.edit(pid) as px:
+        px["output"] = {"video": store.rel(pid, final), "srt": store.rel(pid, srt_path),
+                        "cover": store.rel(pid, cover) if cover else "", "duration": round(t, 1),
+                        "stale": False, "made_at": time.time(),
+                        "real_shots": sum(1 for s in px["shots"] if s.get("video_real")), "shots": len(px["shots"])}
+        return px["output"]
+
+
+# ====================================================================== quick modes (图片 / 视频 tabs)
+def quick_image(pid: str, prompt: str, refs: list[str] | None = None, aspect: str | None = None) -> str:
+    p = store.get(pid)
+    m = Media(pid)
+    aspect = aspect or p["settings"]["aspect"]
+    out = store.project_dir(pid) / "quick" / f"img_{int(time.time()*1000)}.png"
+    ref_paths = [store.abspath(pid, r) for r in (refs or [])]
+    m.image(prompt, out, media.image_size_param(aspect), refs=ref_paths, title="图片生成")
+    rel = store.rel(pid, out)
+    with store.edit(pid) as px:
+        px["quick"].append({"kind": "image", "path": rel, "prompt": prompt, "ts": time.time()})
+    return rel
+
+
+def quick_video(pid: str, prompt: str, image: str | None = None, duration: int = 5, aspect: str | None = None) -> str:
+    p = store.get(pid)
+    m = Media(pid)
+    aspect = aspect or p["settings"]["aspect"]
+    img = store.abspath(pid, image) if image else None
+    if img is None:
+        img_rel = quick_image(pid, prompt, aspect=aspect)
+        img = store.abspath(pid, img_rel)
+    out = store.project_dir(pid) / "quick" / f"vid_{int(time.time()*1000)}.mp4"
+    try:
+        path, _ = m.video(prompt, out, mode="i2v", image=img, refs=[], audio=None, duration=duration, aspect=aspect,
+                          negative="", movement="缓慢推进")
+    except Cancelled:
+        raise
+    except Exception:
+        path = media.animatic(img, out, duration, media.frame_size(aspect), "缓慢推进")
+    rel = store.rel(pid, path)
+    with store.edit(pid) as px:
+        px["quick"].append({"kind": "video", "path": rel, "prompt": prompt, "ts": time.time()})
+    return rel
+
+
+def add_upload(pid: str, filename: str, data: bytes, note: str = "") -> dict:
+    ext = Path(filename).suffix.lower()
+    kind = "image" if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp") else "audio" if ext in (".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg") else "text"
+    out = store.project_dir(pid) / "uploads" / f"{int(time.time()*1000)}{ext or '.bin'}"
+    out.write_bytes(data)
+    item = {"name": filename, "path": store.rel(pid, out), "kind": kind, "note": note}
+    if kind == "text":
+        try:
+            item["text"] = data.decode("utf-8")[:20000]
+        except UnicodeDecodeError:
+            item["text"] = data.decode("gbk", "ignore")[:20000]
+    with store.edit(pid) as p:
+        p["uploads"].append(item)
+    return item
+
+
+def import_library_anchor(pid: str, lib_id: str) -> dict:
+    lib = {x["lib_id"]: x for x in store.library()}
+    item = lib[lib_id]
+    with store.edit(pid) as p:
+        same = next((a for a in p["anchors"] if a["name"] == item["name"]), None)
+        if same:   # same name already in project -> adopt the library look for it
+            aid = same["id"]
+        else:
+            n = sum(1 for a in p["anchors"] if a["type"] == item["type"]) + 1
+            aid = f"{_PREFIX.get(item['type'], 'prop')}_{n}"
+            while any(a["id"] == aid for a in p["anchors"]):
+                n += 1
+                aid = f"{_PREFIX.get(item['type'], 'prop')}_{n}"
+        dst = store.project_dir(pid) / "anchors" / f"{aid}_lib{int(time.time())}{Path(item['image']).suffix}"
+        shutil.copy(store.LIBRARY_DIR / item["image"], dst)
+        a = same if same else {"id": aid}
+        a.update({k: item.get(k, "") for k in ("type", "name", "description", "visual_prompt", "gender", "age", "voice") if item.get(k)})
+        a.update({"image": store.rel(pid, dst), "locked": True, "status": {"image": "done"}, "from_library": lib_id})
+        a.setdefault("history", []).append(a["image"])
+        if not same:
+            p["anchors"].append(a)
+        for s in p["shots"]:
+            if a["name"] in s.get("characters", []) + s.get("props", []) + [s.get("scene")] and s.get("keyframe"):
+                s.setdefault("status", {})["keyframe"] = "stale"
+        return a
+
+
+def save_to_library(pid: str, aid: str) -> dict:
+    p = store.get(pid)
+    a = next(x for x in p["anchors"] if x["id"] == aid)
+    if not a.get("image"):
+        raise RuntimeError("这个主体还没有设定图")
+    items = store.library()
+    lib_id = f"lib_{int(time.time()*1000)}"
+    src = store.abspath(pid, a["image"])
+    dst_name = f"{lib_id}{src.suffix}"
+    shutil.copy(src, store.LIBRARY_DIR / dst_name)
+    item = {k: a.get(k, "") for k in ("type", "name", "description", "visual_prompt", "gender", "age", "voice")}
+    item.update({"lib_id": lib_id, "image": dst_name, "saved_at": time.time(), "from_project": pid})
+    items.append(item)
+    store.library_save(items)
+    return item
