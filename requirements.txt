@@ -5,3 +5,5 @@ openai>=1.30
 requests>=2.31
 pillow>=10.0
 imageio-ffmpeg>=0.5
+# fastapi's built-in telemetry breaks with opentelemetry-api 1.46 (get_logger signature change)
+opentelemetry-api<1.46
