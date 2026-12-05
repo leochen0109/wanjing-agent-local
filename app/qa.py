@@ -44,7 +44,7 @@ SCRIPT_REVISION = SCRIPT_ISSUE
 
 # Version of the QA rules, prompts and thresholds. Scores from different versions are never
 # compared directly: older candidates are re-scored first.
-QA_VERSION = "3.0.0"
+QA_VERSION = "3.1.0"
 SPEECH_MIN_SIMILARITY = 0.85
 
 DEFAULT_WEIGHTS = {
@@ -68,6 +68,7 @@ UNIT_COST_CNY = {
     "llm_rewrite": 0.02,
     "asr": 0.01,
     "music": 0.10,
+    "lipsync": 0.60,
 }
 
 
@@ -790,7 +791,7 @@ VIDEO_QA_PROMPT = """你是严格的电影成片分镜质检评委（Multi-Frame
 2. **画面质量（visual_quality）**：清晰度、光影质感、构图美感、是否存在肢体/手指畸形、五官崩坏、乱码文字或异常伪影。
 3. **提示词遵循度（prompt_adherence）**：主体动作、情绪神态（如流泪微笑、痛苦捂胸滑倒、咬牙推透镜、船身急转避礁）、景别角度是否真正拍出来了，还是人物站着不动/动作缺失。
 4. **角色与道具一致性（character_consistency）**：对照后面的设定参考图检查角色脸部年龄、发型、标志性服装（如小禾明黄雨衣、陈伯深蓝水手外套）、场景与道具（红色小渔船、老式煤油灯）是否一致。（若无参考图则填 null）
-5. **时间连续性（temporal_consistency）**：从图1到图{n_frames}之间主体是否连贯自然，有无无故瞬移、人物突然换脸变形、道具凭空消失或突兀跳变。
+5. **时间连续性与物理规律（temporal_consistency & physics_artifact）**：从图1到图{n_frames}之间主体是否连贯自然，有无无故瞬移、人物突然换脸变形、道具凭空消失、**穿模（身体或道具互相穿透）、多余肢体/手部严重变形、违背重力的悬浮或违反物理规律的扭曲运动**。
 
 请严格只输出一个合法 JSON 对象：
 {{
@@ -802,6 +803,8 @@ VIDEO_QA_PROMPT = """你是严格的电影成片分镜质检评委（Multi-Frame
   "state_contradiction": true或false（存在画面与旁白/剧本目标末态直接矛盾时必须为true）,
   "contradiction_scope": "end|persistent|none"（state_contradiction 为 true 时填写：问题在结束状态填 end；问题是某个应当全程保持的状态没有保持（例如前半段就出现了不该出现的东西）填 persistent；无矛盾填 none）,
   "contradiction_claim": "state_contradiction 为 true 时，用一句话写出具体是什么状态、在哪一段画面与剧本矛盾；否则填空字符串",
+  "physics_artifact": true或false（出现穿模、物体互相穿透、肢体/手部严重畸形、悬浮瞬移等明显违反自然物理规律时为 true）,
+  "physics_note": "physics_artifact 为 true 时写明在哪几帧、具体是什么物理/穿模问题；否则空字符串",
   "severe_defect": true或false（严重画面崩坏/严重穿帮时为true）,
   "has_text": true或false（画面中出现可读或乱码的文字、字幕以外的字样、Logo 或水印时为 true）,
   "text_note": "has_text 为 true 时写明在哪一帧、什么位置",
@@ -856,9 +859,9 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
         if f["duration"] >= max(2.4, dur * 0.72) and "固定" not in (shot.get("movement") or "")
     ]
 
-    # Sample 4 chronological frames (start -> 33% -> 67% -> end)
+    # Sample 6 chronological frames (V3 §4.2: finer temporal & physics inspection)
     frames_dir = (store.project_dir(pid) / "qa_frames" / f"{sid}_{vpath.stem}") if pid else (vpath.parent / f"_qa_{sid}")
-    frames = media.sample_frames(vpath, frames_dir, prefix=sid, count=4)
+    frames = media.sample_frames(vpath, frames_dir, prefix=sid, count=6)
     if len(frames) < 2:
         scored = compute_weighted_score(
             {k: 0.0 for k in DEFAULT_WEIGHTS}, hard_fail=True, threshold=threshold
@@ -1033,6 +1036,9 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
     severe_defect = bool(vlm_res.get("severe_defect", False))
     if severe_defect and "severe_defect" not in autofail:
         flag("severe_defect", "画面评委认为存在严重崩坏或穿帮：" + "；".join(issues[:2]))
+    physics_artifact = bool(vlm_res.get("physics_artifact", False))
+    if physics_artifact and "physics_artifact" not in autofail:
+        flag("physics_artifact", f"疑似穿模/物理规律异常：{vlm_res.get('physics_note') or '；'.join(issues[:2])}")
     if vlm_res.get("has_text"):
         flag("text", f"画面中出现文字/水印/Logo：{vlm_res.get('text_note') or ''}")
 
@@ -1044,7 +1050,9 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
         "temporal_consistency": temp_score,
         "audio_visual_consistency": av_score,
     }
-    hard_fail = bool(l1) or state_contradiction or lip_failed or (severe_defect and "severe_defect" in autofail)
+    hard_fail = (bool(l1) or state_contradiction or lip_failed
+                 or (severe_defect and "severe_defect" in autofail)
+                 or (physics_artifact and "physics_artifact" in autofail))
     scored = compute_weighted_score(dims, hard_fail=hard_fail, threshold=threshold)
     if not hard_fail and scored["total_score"] < threshold:
         flag("score", f"模型综合评分 {scored['total_score']} 低于 {threshold:.0f}")
@@ -1055,6 +1063,8 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
         hard_reasons.append("口型驱动镜头说话时口型不动或明显不同步（两位评委一致）")
     if severe_defect and "severe_defect" in autofail:
         hard_reasons.append("严重画面崩坏（已通过校准门槛的自动判定）")
+    if physics_artifact and "physics_artifact" in autofail:
+        hard_reasons.append("穿模或严重违反物理规律（已通过校准门槛的自动判定）")
     passed = not hard_fail and not flags
     sampled_rel = [_rel(pid, fp) for fp in frames]
     return {
@@ -1073,6 +1083,8 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
         "needs_review": bool(flags) and not hard_fail,
         "review_reasons": [f["message"] for f in flags],
         "severe_defect": severe_defect,
+        "physics_artifact": physics_artifact,
+        "physics_note": str(vlm_res.get("physics_note") or ""),
         "hard_fail_reasons": hard_reasons,
         "file_check": {"passed": True, **file_info},
         "glitches": glitches,
@@ -1229,12 +1241,14 @@ def pick_best_attempt(attempts: list[dict], project_dir: Path | None = None) -> 
         valid = current
 
     def rank_key(item: dict) -> tuple:
-        # spec §5.4: L1 passed > no model flags > human verdict > model score
+        # spec §5.4 & V3 §4.3: human approval > L1 passed > no model flags > baseline tie-break > model score
         q = item.get("qa") or {}
         l1_ok = 0 if (q.get("l1_failures") or q.get("hard_fail", False)) else 1
-        clean = 0 if (q.get("flags") or q.get("needs_review")) else 1
         human = {"approved": 2, None: 1, "": 1, "rejected": 0}.get(item.get("human"), 1)
+        clean = 0 if (q.get("flags") or q.get("needs_review")) else 1
+        # S05 regression protection (V3 §4.3): a clean baseline requires a >= 3-point gain (or human approval) to be replaced
         score = float(q.get("total_score", 0.0))
-        return (l1_ok, clean, human, score, -int(item.get("attempt", 0)))
+        eff_score = score + (3.0 if (item.get("source") in ("V1", "existing") and clean and l1_ok) else 0.0)
+        return (l1_ok, 1 if human == 2 else 0, clean, human, eff_score, score, -int(item.get("attempt", 0)))
 
     return max(valid, key=rank_key)

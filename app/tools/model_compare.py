@@ -68,40 +68,44 @@ def latest() -> dict | None:
     return rs[0] if rs else None
 
 
-def run(pid: str, budget_cny: float = 40.0) -> dict:
+def run(pid: str, budget_cny: float = 60.0, models: tuple[str, str] | list[str] | None = None,
+        resolution: str = "1080P") -> dict:
     from ..providers.dashscope import DashScope
     s = settings.load()
     if settings.media_mode(s) != "real":
         raise RuntimeError("模型对比需要真实模式（已配置 DashScope Key）")
+    pair = list(models) if models and len(models) == 2 else list(MODELS)
+    res_norm = (resolution or "1080P").upper()
+    unit = (0.70 if "1080" in res_norm else 0.35) * 5
     shots = pick_shots(pid)
     missing = [t for t in TYPES if t not in shots]
     if missing:
         raise RuntimeError(f"项目 {pid} 中找不到这些类型的镜头：{missing}")
     rid = time.strftime("%Y%m%d-%H%M%S")
     d = BASE / rid
-    res = {"run_id": rid, "project": pid, "models": list(MODELS), "started": time.time(), "spent_cny": 0.0,
-           "budget_cny": budget_cny, "items": [], "choices": {}, "routes_applied": None}
-    STATE.update(running=True, run_id=rid, done=0, total=len(TYPES) * len(MODELS), error="")
+    res = {"run_id": rid, "project": pid, "models": pair, "resolution": res_norm, "started": time.time(),
+           "spent_cny": 0.0, "budget_cny": budget_cny, "items": [], "choices": {}, "routes_applied": None}
+    STATE.update(running=True, run_id=rid, done=0, total=len(TYPES) * len(pair), error="")
     try:
         for t in TYPES:
             sh = shots[t]
             kf = store.abspath(pid, sh["keyframe"])
             prompt = (sh.get("video_prompt") or sh.get("action", "")) + f" 镜头运动：{sh.get('movement', '固定')}。"
-            side = random.choice(list(MODELS))
+            side = random.choice(pair)
             item = {"type": t, "shot": sh["id"], "prompt": prompt, "left_model": side, "clips": {}}
-            for m in MODELS:
-                if res["spent_cny"] + EST_COST > budget_cny:
+            for m in pair:
+                if res["spent_cny"] + unit > budget_cny:
                     raise RuntimeError(f"对比预算用尽：已用约 ¥{res['spent_cny']:.2f}")
                 audit: dict = {}
-                ds = DashScope({**s, "video_resolution": "720P"}, audit_hook=lambda r, a=audit: a.update(r))
+                ds = DashScope({**s, "video_resolution": res_norm}, audit_hook=lambda r, a=audit: a.update(r))
                 out = d / f"{t}_{m}.mp4"
                 t0 = time.time()
                 try:
                     ds.video(prompt, out, mode="i2v", image=kf, duration=5, ratio=store.get(pid)["settings"]["aspect"],
                              model=m)
                     item["clips"][m] = {"ok": True, "file": out.name, "elapsed_s": round(time.time() - t0, 1),
-                                        "task_id": audit.get("task_id", ""), "est_cost_cny": EST_COST}
-                    res["spent_cny"] = round(res["spent_cny"] + EST_COST, 2)
+                                        "task_id": audit.get("task_id", ""), "est_cost_cny": round(unit, 2)}
+                    res["spent_cny"] = round(res["spent_cny"] + unit, 2)
                 except Exception as e:  # noqa: BLE001
                     item["clips"][m] = {"ok": False, "error": str(e)[:300], "elapsed_s": round(time.time() - t0, 1),
                                         "category": getattr(e, "category", "")}
@@ -121,11 +125,11 @@ def run(pid: str, budget_cny: float = 40.0) -> dict:
     return res
 
 
-def run_async(pid: str, budget_cny: float = 40.0) -> bool:
+def run_async(pid: str, budget_cny: float = 60.0, models: list[str] | None = None, resolution: str = "1080P") -> bool:
     if STATE["running"]:
         return False
     STATE["running"] = True
-    threading.Thread(target=lambda: _safe(run, pid, budget_cny), daemon=True).start()
+    threading.Thread(target=lambda: _safe(run, pid, budget_cny, models, resolution), daemon=True).start()
     return True
 
 
@@ -138,10 +142,11 @@ def _safe(fn, *a):
 
 def blind_view(r: dict) -> list[dict]:
     """What the page shows: clip URLs left/right without model names, plus the choice if made."""
+    pair = list(r.get("models") or MODELS)
     out = []
     for it in r.get("items", []):
         lm = it["left_model"]
-        rm = next(m for m in MODELS if m != lm)
+        rm = next((m for m in pair if m != lm), pair[-1])
         clip = lambda m: it["clips"].get(m) or {}  # noqa: E731
         url = lambda m: f"/model_compare/{r['run_id']}/{clip(m)['file']}" if clip(m).get("ok") else ""  # noqa: E731
         out.append({"type": it["type"], "shot": it["shot"], "left": url(lm), "right": url(rm),
@@ -157,11 +162,12 @@ def choose(run_id: str, shot_type_: str, choice: str, reason: str = "") -> dict:
     r = _read(p, None)
     if not r:
         raise KeyError(run_id)
+    pair = list(r.get("models") or MODELS)
     it = next((i for i in r["items"] if i["type"] == shot_type_), None)
     if it is None:
         raise KeyError(shot_type_)
     lm = it["left_model"]
-    rm = next(m for m in MODELS if m != lm)
+    rm = next((m for m in pair if m != lm), pair[-1])
     winner = "same" if choice == "same" else (lm if choice == "left" else rm)
     r.setdefault("choices", {})[shot_type_] = {"choice": choice, "winner": winner, "reason": reason, "ts": time.time()}
     _write(p, r)
@@ -169,11 +175,14 @@ def choose(run_id: str, shot_type_: str, choice: str, reason: str = "") -> dict:
 
 
 def apply_routes(run_id: str) -> dict:
-    """Route a shot type to Wan 3.0 only where it was clearly preferred."""
+    """Route a shot type to the preferred non-baseline model where it won."""
     r = _read(BASE / run_id / "results.json", None)
     if not r:
         raise KeyError(run_id)
-    routes = {t: c["winner"] for t, c in (r.get("choices") or {}).items() if c.get("winner") == "wan3.0-video"}
+    pair = list(r.get("models") or MODELS)
+    baseline = pair[0]
+    routes = {t: c["winner"] for t, c in (r.get("choices") or {}).items()
+              if c.get("winner") and c["winner"] not in ("same", baseline)}
     settings.save({"video_model_routes": routes})
     r["routes_applied"] = {"routes": routes, "ts": time.time()}
     _write(BASE / run_id / "results.json", r)
@@ -185,11 +194,14 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     rp = sub.add_parser("run")
     rp.add_argument("--project", required=True)
-    rp.add_argument("--budget", type=float, default=40.0)
+    rp.add_argument("--budget", type=float, default=60.0)
+    rp.add_argument("--models", default="", help="comma-separated model pair, e.g. wan3.0-video,wan3.0-video-prime")
+    rp.add_argument("--resolution", default="1080P")
     sub.add_parser("status")
     a = ap.parse_args(argv)
     if a.cmd == "run":
-        print(json.dumps(run(a.project, a.budget), ensure_ascii=False, indent=1))
+        ms = [x.strip() for x in a.models.split(",") if x.strip()] if a.models else None
+        print(json.dumps(run(a.project, a.budget, ms, a.resolution), ensure_ascii=False, indent=1))
     else:
         print(json.dumps(latest(), ensure_ascii=False, indent=1))
 

@@ -2,11 +2,11 @@
 
 | Field | Value |
 | :--- | :--- |
-| Version | V3 Spec (Draft 1) |
+| Version | V3 Spec (Revision 1) |
 | Date | 2026-12-05 |
 | Baseline | Branch `v2` (`06d0eaf`), V2 Execution Report (`reports/V2/V2_Execution_Report.md`), `reports/V2/ab_review.json`, `reports/V2/evidence/MODEL-1/results.json` |
 | Language | English (adopted as the standard spec language from V3 onward) |
-| Status | Draft — awaiting Leo's review before coding begins |
+| Status | Approved (2026-12-05). Execution order: complete all M0–M4 code & automated tests first, then run live verification |
 
 ---
 

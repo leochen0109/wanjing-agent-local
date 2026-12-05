@@ -3,11 +3,15 @@
 items are skipped unless force=True."""
 from __future__ import annotations
 
+import copy
+import io
+import json
 import math
 import threading
 import shutil
 import time
 import traceback
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable
@@ -84,13 +88,21 @@ class Media:
         self._tl.cost = est
         return self.ds.music(prompt, out)
 
-    def tts(self, text: str, out: Path, voice: str) -> Path:
+    def tts(self, text: str, out: Path, voice: str, instructions: str = "") -> Path:
         if self.ds:
             est = qa.estimate_cost_cny("tts")
             qa.check_budget(self.pid, est, self.s)
             self._tl.cost = est
-            return self.ds.tts(text, out, voice=voice)
+            return self.ds.tts(text, out, voice=voice, instructions=instructions)
         return media.silent_wav(out, max(1.2, len(text) * 0.23))
+
+    def post_lipsync(self, video_path: Path, audio_path: Path, out: Path) -> Path:
+        if not self.ds:
+            return video_path
+        est = qa.UNIT_COST_CNY.get("lipsync", 0.60)
+        qa.check_budget(self.pid, est, self.s)
+        self._tl.cost = est
+        return self.ds.post_lipsync(video_path, audio_path, out, cancelled=self.cancelled)
 
     def video(self, prompt: str, out: Path, *, mode: str, image: Path | None, last_image: Path | None = None,
               refs: list[Path], audio: Path | None, duration: int, aspect: str, negative: str,
@@ -99,33 +111,69 @@ class Media:
         if model is None and shot is not None:
             model = route_model(shot, mode=mode, audio=audio, last_image=last_image, s=self.s)
         if self.ds and mode != "animatic":
-            self._tl.key = runs.request_key(kind="video", mode=mode, model=model or "", prompt=prompt, image=image,
-                                                 last_image=last_image, audio=audio, duration=duration, aspect=aspect)
+            strat = resolve_dialogue_strategy(shot, self.s) if (shot and audio is not None) else ""
+            if strat == "tts_drive" and model is None:
+                model = "wan2.7-i2v"
+            use_post_lip = strat == "post_lipsync" and audio is not None and last_image is None
+            drive_audio = None if use_post_lip else audio
+
+            primary = model or self.s.get("video_model", "wan3.0-video")
+            self._tl.key = runs.request_key(kind="video", mode=mode, model=primary, prompt=prompt, image=image,
+                                            last_image=last_image, audio=drive_audio, duration=duration, aspect=aspect,
+                                            post_lip=use_post_lip)
             reused = runs.take_recovered(self.pid, self._tl.key)
             if reused:
                 return reused, True
-            res = (self.s.get("video_resolution") or "720P").upper()
+            res = (self.s.get("video_resolution") or "1080P").upper()
             est = qa.estimate_cost_cny("video", duration_s=duration, resolution=res, mode=mode)
             qa.check_budget(self.pid, est, self.s)
             self._tl.cost = est
+            base_out = out.with_name(f"_raw_{out.name}") if use_post_lip else out
             try:
                 p = self.ds.video(
-                    prompt, out, mode=mode, image=image, last_image=last_image, refs=refs, audio=audio,
-                    duration=duration, ratio=aspect, negative=negative, model=model, cancelled=self.cancelled,
+                    prompt, base_out, mode=mode, image=image, last_image=last_image, refs=refs, audio=drive_audio,
+                    duration=duration, ratio=aspect, negative=negative, model=primary, cancelled=self.cancelled,
                 )
-                return p, True
-            except DashScopeError:
-                # If first+last frame via wan2.7-i2v fails on parameter constraint, fallback once to kf2v
-                if last_image is not None and mode == "i2v":
+            except DashScopeError as err1:
+                fb = self.s.get("video_fallback_model") or "wan2.7-i2v"
+                # Model or parameter mismatch on primary (e.g. wan3.0-video-prime on driving_audio / FLF): fallback cleanly
+                if mode == "i2v" and fb and fb != primary and err1.category in ("Model Unavailable", "Invalid Parameters", "Invalid Endpoint"):
+                    qa.check_budget(self.pid, est, self.s)
+                    self._tl.cost = est
+                    try:
+                        p = self.ds.video(
+                            prompt, base_out, mode=mode, image=image, last_image=last_image, refs=refs, audio=drive_audio,
+                            duration=duration, ratio=aspect, negative=negative, model=fb, cancelled=self.cancelled,
+                        )
+                    except DashScopeError:
+                        if last_image is not None:
+                            est_kf = qa.estimate_cost_cny("video", duration_s=duration, resolution=res, mode="kf2v")
+                            qa.check_budget(self.pid, est_kf, self.s)
+                            self._tl.cost = est_kf
+                            p = self.ds.video(
+                                prompt, base_out, mode="kf2v", image=image, last_image=last_image, refs=refs, audio=None,
+                                duration=duration, ratio=aspect, negative=negative, cancelled=self.cancelled,
+                            )
+                        else:
+                            raise
+                elif last_image is not None and mode == "i2v":
                     est_kf = qa.estimate_cost_cny("video", duration_s=duration, resolution=res, mode="kf2v")
                     qa.check_budget(self.pid, est_kf, self.s)
                     self._tl.cost = est_kf
                     p = self.ds.video(
-                        prompt, out, mode="kf2v", image=image, last_image=last_image, refs=refs, audio=None,
+                        prompt, base_out, mode="kf2v", image=image, last_image=last_image, refs=refs, audio=None,
                         duration=duration, ratio=aspect, negative=negative, cancelled=self.cancelled,
                     )
-                    return p, True
-                raise
+                else:
+                    raise
+            if use_post_lip and audio is not None:
+                try:
+                    p = self.post_lipsync(p, audio, out)
+                    base_out.unlink(missing_ok=True)
+                except Exception:
+                    shutil.move(str(p), str(out))
+                    p = out
+            return p, True
         if image is None:
             raise RuntimeError("没有首帧图，无法做动态分镜")
         return media.animatic(image, out, duration, media.frame_size(aspect), movement), False
@@ -155,6 +203,88 @@ def route_model(shot: dict, *, mode: str, audio=None, last_image=None, s: dict |
     if not routes or mode != "i2v" or audio is not None or last_image is not None:
         return None
     return routes.get(shot_type(shot)) or None
+
+
+# ====================================================================== V3 lip-sync, physics & continuity (spec §3.2, §3.3)
+HIGH_MOTION_WORDS = ("奔跑", "冲进", "撞开", "推门", "海浪", "暴雨", "涉水", "火焰", "点燃", "火柴", "划燃", "握紧",
+                     "拿起", "递给", "拥抱", "滑倒", "攀爬", "旋转")
+HIGH_MOTION_NEG = "穿模，物体互相穿透，手部畸形，多余手指，人物悬浮，动作瞬移，物理规律异常"
+
+
+def speaker_face_visible(shot: dict) -> bool:
+    """V3 §3.2.4: avoid forcing close-up lip-sync when the speaker's face is tiny or turned away."""
+    if shot.get("shot_size") in WIDE_SIZES or shot.get("angle") in ("鸟瞰",):
+        return False
+    txt = " ".join(str(shot.get(k) or "") for k in ("action", "image_prompt", "video_prompt"))
+    if any(w in txt for w in ("背对镜头", "背影", "远景剪影", "看不见脸")):
+        return False
+    return True
+
+
+def resolve_dialogue_strategy(shot: dict | None, s: dict | None = None) -> str:
+    """Return effective dialogue handling: wan3_drive | wan3_native | post_lipsync | tts_drive | overlay."""
+    s = s or settings.load()
+    if shot and not speaker_face_visible(shot):
+        return "overlay"
+    legacy = s.get("dialogue_audio", "tts_drive")
+    if legacy in ("overlay", "native") and s.get("lipsync_strategy", "auto") == "auto":
+        return "wan3_native" if legacy == "native" else "overlay"
+    strat = s.get("lipsync_strategy", "auto")
+    if strat in ("wan3_drive", "wan3_native", "post_lipsync", "tts_drive", "overlay"):
+        return strat
+    return "wan3_drive"
+
+
+def physics_negative(shot: dict, base_neg: str = "") -> str:
+    """Append anti-clipping / physics guardrails for high-motion or hand-interaction shots (V3 §3.3)."""
+    txt = " ".join(str(shot.get(k) or "") for k in ("action", "image_prompt", "video_prompt", "movement"))
+    if any(w in txt for w in HIGH_MOTION_WORDS):
+        return f"{base_neg}，{HIGH_MOTION_NEG}".strip("，")
+    return base_neg
+
+
+def _tts_instructions(p: dict, shot: dict, narration: bool) -> str:
+    """Extract concise acting/emotion instructions for qwen3-tts-instruct-flash (V3 §2.1)."""
+    sc = p.get("script") or {}
+    tone = (sc.get("tone") or "").strip()
+    target = (shot.get("narration") if narration else shot.get("dialogue") or "").strip()
+    if not narration and target:
+        for scene in sc.get("scenes") or []:
+            for line in scene.get("lines") or []:
+                if line.get("type") == "dialogue" and (line.get("text") or "").strip() == target and line.get("emotion"):
+                    return f"情绪：{line['emotion']}，语气自然真实"[:60]
+    if narration:
+        return f"沉稳叙事旁白，基调{tone or '温暖克制'}，吐字清晰自然"[:60]
+    act = (shot.get("action") or "")[:30]
+    return f"贴合画面情境（{act}），语气自然有电影表演感"[:60] if act else ""
+
+
+def _chained_prev_frame(pid: str, p: dict, shot: dict) -> Path | None:
+    """V3 §3.3: optional continuity frame from the previous shot when both share the same scene."""
+    s0 = settings.load()
+    if not (p.get("settings", {}).get("chain_last_frame") or s0.get("chain_last_frame")):
+        return None
+    shots = p.get("shots") or []
+    idx = next((i for i, x in enumerate(shots) if x.get("id") == shot.get("id")), -1)
+    if idx <= 0:
+        return None
+    prev = shots[idx - 1]
+    if not shot.get("scene") or prev.get("scene") != shot.get("scene"):
+        return None
+    pdir = store.project_dir(pid)
+    if prev.get("video"):
+        vp = store.abspath(pid, prev["video"])
+        if vp.exists():
+            out = pdir / "keyframes" / f"_chain_{prev['id']}_to_{shot['id']}.jpg"
+            try:
+                return media.extract_frame(vp, out, last=True)
+            except Exception:
+                pass
+    if prev.get("keyframe"):
+        kp = store.abspath(pid, prev["keyframe"])
+        if kp.exists():
+            return kp
+    return None
 
 
 # ====================================================================== helpers
@@ -436,7 +566,10 @@ def render_keyframes(pid: str, ids: list[str] | None = None, force: bool = False
 
         attempts = list(shot_now.get("attempts_keyframe") or [])
         cur_img_prompt = shot_now.get("image_prompt") or shot_now.get("action", "")
-        cur_neg = base_neg
+        cur_neg = physics_negative(shot_now, base_neg)
+        chain_ref = _chained_prev_frame(pid, pp, shot_now)
+        if chain_ref and chain_ref not in refs:
+            refs = [*refs[:8], chain_ref]
         fix = ""
         budget_stopped = False
 
@@ -564,8 +697,9 @@ def synth_voices(pid: str, ids: list[str] | None = None, force: bool = False, pr
         _check(pid)
         text = shot["dialogue"] if kind == "dialogue" else shot["narration"]
         voice = _voice_for(p, shot, kind == "narration")
+        instr = _tts_instructions(p, shot, kind == "narration")
         out = store.project_dir(pid) / "audio" / f"{shot['id']}_{kind}_{int(time.time()*1000)}.wav"
-        m.tts(text, out, voice)
+        m.tts(text, out, voice, instructions=instr)
         dur = media.wav_duration(out)
         field = "audio" if kind == "dialogue" else "narr_audio"
         with store.edit(pid) as px:
@@ -700,11 +834,11 @@ def render_videos(pid: str, ids: list[str] | None = None, force: bool = False, p
                             _status(s, "video", "failed", str(e))
                 raise
 
-        # V2 Real Multi-Frame QA + Up-to-3 Diagnostic Retries + Best-Candidate Selection
+        # V2/V3 Real Multi-Frame QA + Up-to-3 Diagnostic Retries + Best-Candidate Selection
         attempts = list(shot_now.get("attempts_video") or [])
         cur_img_p = shot_now.get("image_prompt") or shot_now.get("action", "")
         cur_vid_p = shot_now.get("video_prompt") or shot_now.get("action", "")
-        cur_neg = base_neg
+        cur_neg = physics_negative(shot_now, base_neg)
         cur_kf = store.abspath(pid, shot_now["keyframe"]) if shot_now.get("keyframe") else None
         cur_end_kf = store.abspath(pid, shot_now["end_keyframe"]) if shot_now.get("end_keyframe") else None
         budget_stopped = False
@@ -720,10 +854,11 @@ def render_videos(pid: str, ids: list[str] | None = None, force: bool = False, p
             audio = None
             has_voice = False
             if shot_now.get("dialogue"):
-                if drive == "tts_drive" and shot_now.get("audio") and mode == "i2v" and not cur_end_kf:
+                d_strat = resolve_dialogue_strategy(shot_now, m.s)
+                if d_strat in ("wan3_drive", "tts_drive", "post_lipsync") and shot_now.get("audio") and mode == "i2v" and not cur_end_kf:
                     audio = store.abspath(pid, shot_now["audio"])
                     has_voice = True
-                elif drive == "native":
+                elif d_strat == "wan3_native":
                     prompt += f" 【{shot_now.get('speaker','')}】说：“{shot_now['dialogue']}”"
                     has_voice = True
 
@@ -1864,3 +1999,92 @@ def save_to_library(pid: str, aid: str) -> dict:
     items.append(item)
     store.library_save(items)
     return item
+
+
+# ====================================================================== V3 project clone & ZIP bundle (spec §5.3, §5.4)
+def clone_project_v3(src_pid: str, title: str = "", keep_keyframes: bool = True, keep_voices: bool = True) -> dict:
+    """Clone an existing project's script, settings, anchors, and storyboard into a fresh V3 copy
+    with `source_project` linked for instant blind A/B against the source version."""
+    src = store.snapshot(src_pid)
+    src_dir = store.project_dir(src_pid)
+    new_title = title.strip() or f"{src.get('title') or src_pid} · V3"
+    dst = store.new_project(brief=src.get("brief", ""), skill=src.get("skill", ""), title=new_title)
+    dst_pid = dst["id"]
+    dst_dir = store.project_dir(dst_pid)
+
+    def _copy_asset(rel_p: str) -> str:
+        if not rel_p or rel_p.startswith("lib:"):
+            return rel_p
+        sp = src_dir / rel_p
+        if not sp.exists():
+            return ""
+        dp = dst_dir / rel_p
+        dp.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sp, dp)
+        return rel_p
+
+    new_anchors = []
+    for a in copy.deepcopy(src.get("anchors") or []):
+        a["image"] = _copy_asset(a.get("image", ""))
+        a["upload"] = _copy_asset(a.get("upload", ""))
+        a["history"] = [x for x in (_copy_asset(h) for h in (a.get("history") or [])) if x]
+        new_anchors.append(a)
+
+    new_shots = []
+    for s in copy.deepcopy(src.get("shots") or []):
+        clean_s = {k: s.get(k) for k in ("id", "scene", "characters", "props", "shot_size", "angle", "movement",
+                                          "duration", "action", "dialogue", "speaker", "narration", "transition",
+                                          "image_prompt", "video_prompt", "narr_delay") if k in s}
+        clean_s["status"] = {}
+        if keep_keyframes and s.get("keyframe"):
+            kf = _copy_asset(s["keyframe"])
+            if kf:
+                clean_s["keyframe"] = kf
+                clean_s["history"] = [kf]
+                clean_s["status"]["keyframe"] = "done"
+        if keep_voices:
+            for af in ("audio", "narr_audio"):
+                if s.get(af):
+                    copied = _copy_asset(s[af])
+                    if copied:
+                        clean_s[af] = copied
+                        if s.get(af + "_len"):
+                            clean_s[af + "_len"] = s[af + "_len"]
+            if clean_s.get("audio") or clean_s.get("narr_audio"):
+                clean_s["status"]["audio"] = "done"
+        clean_s["v2_status"] = qa.PENDING
+        new_shots.append(clean_s)
+
+    with store.edit(dst_pid) as px:
+        px["settings"] = copy.deepcopy(src.get("settings") or px["settings"])
+        px["script"] = copy.deepcopy(src.get("script"))
+        px["anchors"] = new_anchors
+        px["shots"] = new_shots
+        px["source_project"] = src_pid
+    return store.get(dst_pid)
+
+
+def export_bundle_zip(pid: str) -> bytes:
+    """Pack final MP4, SRT, script.json, qa_summary.json, and cost_summary.json into an in-memory ZIP (V3 §5.4)."""
+    p = store.snapshot(pid)
+    pdir = store.project_dir(pid)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        out = p.get("output") or {}
+        if out.get("video") and (pdir / out["video"]).exists():
+            zf.write(pdir / out["video"], arcname=f"{p.get('title') or pid}.mp4")
+        if out.get("srt") and (pdir / out["srt"]).exists():
+            zf.write(pdir / out["srt"], arcname=f"{p.get('title') or pid}.srt")
+        zf.writestr("script.json", json.dumps(p.get("script") or {}, ensure_ascii=False, indent=2))
+        qa_sum = [{
+            "id": s["id"],
+            "status": s.get("v2_status"),
+            "video": s.get("video", ""),
+            "score": (s.get("qa_video") or {}).get("total_score"),
+            "l1_failures": (s.get("qa_video") or {}).get("l1_failures") or [],
+            "flags": (s.get("qa_video") or {}).get("flags") or [],
+            "human_review": s.get("human_review"),
+        } for s in p.get("shots") or []]
+        zf.writestr("qa_summary.json", json.dumps(qa_sum, ensure_ascii=False, indent=2))
+        zf.writestr("cost_summary.json", json.dumps(p.get("cost") or {}, ensure_ascii=False, indent=2))
+    return buf.getvalue()

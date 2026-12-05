@@ -557,6 +557,41 @@ class DashScope:
         self._audit("music", model, http_status=200, elapsed_s=time.time() - t0, final_status="succeeded")
         return p
 
+    # ------------------------------------------------------------------ post lip-sync (V3 spec §3.2)
+    def post_lipsync(self, video_path: str | Path, audio_path: str | Path, out: str | Path,
+                     model: str | None = None, cancelled=None) -> Path:
+        """Apply a Bailian talking-head / lip-sync model (e.g. videoretalk) to an existing clip + audio."""
+        model = model or self.s.get("lipsync_model", "videoretalk")
+        t0 = time.time()
+        tid = ""
+        try:
+            v_oss = self.upload_temp(video_path, model)
+            a_oss = self.upload_temp(audio_path, model)
+            payload = {
+                "model": model,
+                "input": {"video_url": v_oss, "audio_url": a_oss},
+                "parameters": {"video_extension": False},
+            }
+            tid = self._create("/api/v1/services/aigc/image2video/video-synthesis", payload, {OSS_HEADER: "enable"})
+            self._task("submitted", task_id=tid, kind="video", model=model, out=out)
+            o = self._wait(tid, timeout=900, interval=6, cancelled=cancelled, model=model)
+            url = self._video_url(o)
+            if not url:
+                raise DashScopeError(f"口型合成结果为空: {str(o)[:300]}", category="Response Parsing Error", task_id=tid, model=model)
+            res_path = self.download(url, out)
+            self._task("done", task_id=tid, kind="video", model=model, out=out)
+            self._audit("lipsync", model, task_id=tid, http_status=200, elapsed_s=time.time() - t0, final_status="succeeded")
+            return res_path
+        except DashScopeError as e:
+            self._audit("lipsync", model, task_id=tid or e.task_id, http_status=e.status_code,
+                        error_category=e.category, error_reason=str(e), elapsed_s=time.time() - t0, final_status="failed")
+            raise
+        except Exception as e:
+            cat = classify_error(exc=e)
+            self._audit("lipsync", model, task_id=tid, error_category=cat, error_reason=str(e),
+                        elapsed_s=time.time() - t0, final_status="failed")
+            raise DashScopeError(str(e), category=cat, task_id=tid, model=model) from e
+
 
 # Qwen3-TTS voices (subset of the official list, as catalogued in lumenx/src/audio/tts.py)
 VOICES = [

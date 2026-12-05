@@ -28,6 +28,8 @@ def _checks_of(q: dict) -> dict:
         flagged.append("lip_sync_fail")
     if q.get("severe_defect"):
         flagged.append("severe_defect_raw")
+    if q.get("physics_artifact"):
+        flagged.append("physics_artifact")
     return {"flags": sorted(set(flagged)), "l1": list(q.get("l1_failures") or []),
             "hard_fail": bool(q.get("hard_fail")), "score": q.get("total_score"), "qa_version": q.get("qa_version")}
 
@@ -40,6 +42,9 @@ def add_label(*, pid: str, sid: str, attempt, video: str, human: str, source: st
     sc = (qa or {}).get("state_confirmation") or {}
     if sc.get("votes"):
         rec["state_votes"] = [{"model": v.get("model"), "verdict": v.get("verdict")} for v in sc["votes"]]
+    lv = ((qa or {}).get("audio_check") or {}).get("lip_sync_votes") or []
+    if lv:
+        rec["lipsync_votes"] = [{"model": v.get("model"), "lip_sync": v.get("lip_sync")} for v in lv if "error" not in v]
     with _lock:
         LABELS.parent.mkdir(parents=True, exist_ok=True)
         with LABELS.open("a", encoding="utf-8") as f:
@@ -95,10 +100,20 @@ def summarize(labels: list[dict] | None = None) -> dict:
             m["agree"] += says_bad == (r["human"] == "bad")
     for m in models.values():
         m["agreement"] = round(m["agree"] / m["n"], 3) if m["n"] else None
+    lip_models: dict = {}
+    for r in rows:
+        for v in r.get("lipsync_votes") or []:
+            m = lip_models.setdefault(v.get("model"), {"n": 0, "agree": 0})
+            says_bad = str(v.get("lip_sync") or "").lower() in ("poor", "no_mouth_motion")
+            m["n"] += 1
+            m["agree"] += says_bad == (r["human"] == "bad")
+    for m in lip_models.values():
+        m["agreement"] = round(m["agree"] / m["n"], 3) if m["n"] else None
     overturned = [{"pid": r["pid"], "sid": r["sid"], "attempt": r.get("attempt"), "human": r["human"],
                    "qa_said": "fail" if r.get("hard_fail") else ("flag" if r.get("flags") else "pass")}
                   for r in rows
                   if (r["human"] == "ok" and r.get("hard_fail")) or (r["human"] == "bad" and not r.get("hard_fail") and not r.get("flags"))]
-    return {"labels": len(rows), "by_check": per, "state_models": models, "overturned": overturned,
-            "gate": {"min_labels": GATE_MIN_LABELS, "min_precision": GATE_MIN_PRECISION},
-            "autofail_recommended": sorted(c for c, v in per.items() if v["may_autofail"] and c in ("lip_sync_fail", "severe_defect"))}
+    return {"labels": len(rows), "by_check": per, "state_models": models, "lipsync_models": lip_models,
+            "overturned": overturned, "gate": {"min_labels": GATE_MIN_LABELS, "min_precision": GATE_MIN_PRECISION},
+            "autofail_recommended": sorted(c for c, v in per.items()
+                                           if v["may_autofail"] and c in ("lip_sync_fail", "severe_defect", "physics_artifact"))}

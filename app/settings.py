@@ -46,30 +46,35 @@ DEFAULTS: dict = {
     "llm_base_url": "",                # empty -> {dashscope}/compatible-mode/v1
     "llm_api_key": "",                 # empty -> dashscope_api_key
     "llm_model": "qwen3.7-plus",
-    "llm_fallback_models": ["qwen3.6-plus", "qwen-plus"],
-    "vl_model": "qwen3-vl-plus",
-    "vl_fallback_models": ["qwen3.6-plus"],   # qwen-vl-max / qwen3-vl-max are not available on this key (404)
+    "llm_fallback_models": ["qwen3.6-plus", "qwen-max", "qwen-plus"],
+    # V3 (§2.1, §4.1): qwen3.6-plus promoted to primary VL judge (77.8% vs 55.6% human agreement in V2)
+    "vl_model": "qwen3.6-plus",
+    "vl_fallback_models": ["qwen3-vl-plus"],
 
-    # ---- generation models ----
+    # ---- generation models (V3 quality-first defaults, §2.1 & §3.1) ----
     "image_model": "wan2.7-image-pro",     # t2i + i2i (up to 9 reference images)
-    "video_model": "wan2.7-i2v",           # first-frame image -> video (+ driving audio)
+    "video_model": "wan3.0-video",         # upgraded from wan2.7-i2v; probe_models --apply promotes wan3.0-video-prime if available
+    "video_fallback_model": "wan2.7-i2v",  # automatic fallback when primary rejects a mode (e.g. driving_audio / FLF)
     "r2v_model": "wan2.7-r2v",             # reference images -> video
-    "video_resolution": "720P",
-    "tts_model": "qwen3-tts-flash",
+    "video_resolution": "1080P",           # V3 quality-first: 1080P default
+    "tts_model": "qwen3-tts-instruct-flash",  # V3 emotion-aware TTS (auto-falls back to qwen3-tts-flash)
     "narrator_voice": "Ethan",
 
     # ---- behaviour ----
     "media_mode": "auto",        # auto: real if a DashScope key exists, else mock; real; mock
     "video_mode": "i2v",         # i2v | r2v | animatic (Ken-Burns from keyframes, free)
     "dialogue_audio": "tts_drive",  # tts_drive: TTS drives lip-sync | overlay | native (model speaks)
+    "lipsync_strategy": "auto",  # V3 (§3.2): auto | wan3_drive | wan3_native | post_lipsync | tts_drive | overlay
+    "lipsync_model": "videoretalk",
+    "chain_last_frame": False,   # V3 (§3.3): optional last-frame continuity reference across same-scene shots
     "keyframe_review": True,     # QA agent checks keyframes against anchors with a VL model
-    "video_review": True,        # V2 multi-frame + ffmpeg + audio-visual QA on generated videos
-    "qa_threshold": 80,          # 0..100 pass mark for V2 QA engine
+    "video_review": True,        # V2/V3 multi-frame + ffmpeg + audio-visual QA on generated videos
+    "qa_threshold": 80,          # 0..100 pass mark for QA engine
     "max_retries": 3,            # max total generation attempts per shot asset (configurable)
     "budget_limit_cny": 500.0,   # per-project CNY budget circuit breaker
-    "run_cap_cny": 60.0,         # cap for one QA / repair run, on top of the project cap
+    "run_cap_cny": 80.0,         # cap for one QA / repair / 1080P production run, on top of the project cap
     # a claimed state contradiction is checked by two independent models; both must confirm it
-    "state_confirm_models": ["qwen3-vl-plus", "qwen3.6-plus"],
+    "state_confirm_models": ["qwen3.6-plus", "qwen3-vl-plus"],
     # model checks allowed to fail a shot on their own; only add one after calibration (spec §5.5)
     "qa_autofail_checks": [],
     "asr_model": "qwen-audio-3.1-asr-flash",  # V2.2: word timestamps for the narration timing check
@@ -95,8 +100,9 @@ DEFAULTS: dict = {
 SECRET_KEYS = ("dashscope_api_key", "llm_api_key")
 # probed on the project key (2026-12-05): these names return 404 / 403
 KNOWN_UNAVAILABLE = {"qwen-vl-max", "qwen3-vl-max", "qwen-vl-max-latest", "fun-music-v1", "fun-music-preview"}
-MODEL_KEYS = ("llm_model", "vl_model", "image_model", "video_model", "r2v_model", "tts_model", "omni_model",
-              "asr_model", "music_model")
+MODEL_KEYS = ("llm_model", "vl_model", "image_model", "video_model", "video_fallback_model", "r2v_model",
+              "tts_model", "omni_model", "asr_model", "music_model", "lipsync_model")
+CAPABILITIES_FILE = DATA_DIR / "model_capabilities.json"
 DEMO = False   # set by `python run.py --demo`
 _lock = threading.Lock()
 
@@ -178,15 +184,27 @@ def media_mode(s: dict | None = None) -> str:
     return m
 
 
+def probed_unavailable() -> set[str]:
+    """Model names recorded as unavailable by `python -m app.tools.probe_models` (V3 §2.2)."""
+    if not CAPABILITIES_FILE.exists():
+        return set()
+    try:
+        caps = json.loads(CAPABILITIES_FILE.read_text(encoding="utf-8"))
+        return {m for m, info in (caps.get("models") or {}).items() if info.get("available") is False}
+    except Exception:
+        return set()
+
+
 def model_warnings(s: dict | None = None) -> list[str]:
-    """Configured model names that are known not to work on this key (spec §10.3)."""
+    """Configured model names that are known not to work on this key (spec §10.3, V3 §2.2)."""
     s = s or load()
+    bad = KNOWN_UNAVAILABLE | probed_unavailable()
     out = []
     for k in MODEL_KEYS:
-        if s.get(k) in KNOWN_UNAVAILABLE:
+        if s.get(k) in bad:
             out.append(f"{k} = {s[k]} 在当前 Key 上不可用")
     for k in ("llm_fallback_models", "vl_fallback_models", "omni_fallback_models", "state_confirm_models"):
         for m in s.get(k) or []:
-            if m in KNOWN_UNAVAILABLE:
+            if m in bad:
                 out.append(f"{k} 中的 {m} 在当前 Key 上不可用")
     return out

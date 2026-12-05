@@ -494,6 +494,7 @@ function boardHTML() {
     <button class="btn" data-act="render_videos" ${disabled()}>生成全部视频</button>
     <select id="vmode" title="视频生成方式"><option value="i2v" ${vm === 'i2v' ? 'selected' : ''}>首帧图生视频</option><option value="r2v" ${vm === 'r2v' ? 'selected' : ''}>参考图生视频</option><option value="animatic" ${vm === 'animatic' ? 'selected' : ''}>动态分镜（免费）</option></select>
     <button class="btn pri" data-act="assemble" ${disabled()}>合成成片</button>
+    <button class="btn" data-x="cloneV3" title="保留剧本、主体与首帧/配音，克隆为 V3 新项目并关联盲选对比">✦ 克隆为 V3 重制版</button>
     <span class="stat">${sh.length} 个镜头 · 共 ${total}s</span></div>`;
   if (!sh.length) return tb + `<div class="empty"><b>还没有分镜</b>导演 Agent 会把剧本拆成镜头：景别、角度、运镜、时长、台词。</div>`;
   const vert = p.settings.aspect === '9:16';
@@ -564,11 +565,13 @@ function reviewHTML() {
   const cnt = st => sh.filter(x => stOf(x) === st).length;
   const cost = p.cost || {};
   const head = `<div class="toolbar"><button class="btn" data-act="review_shots" ${disabled()}>按当前 QA 规则全量质检</button>
+    <a class="btn" href="/api/projects/${p.id}/export_eval.jsonl" download="${p.id}_eval_export.jsonl" title="单向导出分镜候选、质检标记与人工结论供 Agent Eval Studio 导入">⬇ 导出 Eval Studio JSONL</a>
     <span class="stat">通过 ${cnt('Passed')} · 人工通过 ${cnt('Approved')} · 待人工审核 ${cnt('Needs Review')} · 未通过 ${cnt('Failed')} · 人工判失败 ${cnt('Rejected')} · 剧本问题 ${cnt('Script Issue')} / 共 ${sh.length} 镜</span>
     ${cost.spent_cny != null ? `<span class="stat">已用 ¥${(+cost.spent_cny).toFixed(2)} / 上限 ¥${(+cost.limit_cny || 0).toFixed(0)}</span>` : ''}</div>
     <div class="v2strip">${sh.map(x => `<span title="${esc((x.qa_video || {}).total_score ?? '')}">${x.id} ${v2tag(x.v2_status)}</span>`).join('')}</div>`;
   const items = sh.filter(x => ['Needs Review', 'Script Issue', 'Failed', 'Rejected'].includes(stOf(x)) || (x.review_log || []).length);
   if (!items.length) return head + `<div class="empty"><b>没有需要人工审核的镜头</b>自动检查有提示、评委意见不一致、超预算或未通过的镜头会出现在这里。</div>`;
+  const rd = S.revDraft || {};
   return head + items.map(x => {
     const q = x.qa_video || {};
     const atts = (x.attempts_video || []).filter(a => a.path);
@@ -576,7 +579,8 @@ function reviewHTML() {
     const reasons = [...(q.l1_failures || []).map(r => '确定性检查未通过：' + r), ...(q.flags || []).map(f => f.message + ((f.times || []).length ? `（${f.times.map(fmtS).join('、')}）` : ''))];
     if (!reasons.length) reasons.push(...((q.review_reasons || []).length ? q.review_reasons : [q.total_score != null ? `模型评分 ${q.total_score}/100` : '预算停止或无法判断']));
     const pending = ['Needs Review', 'Script Issue', 'Failed'].includes(stOf(x));
-    return `<div class="rcard"><div class="rh"><b>${x.id}</b> ${v2tag(x.v2_status)} <span class="stat">AI 评分 ${q.total_score ?? '—'}/100 · 规则版本 ${esc(q.qa_version || '旧版')}</span></div>
+    const dx = rd[x.id] || {};
+    return `<div class="rcard" data-rcard="${x.id}"><div class="rh"><b>${x.id}</b> <span class="rtag">${v2tag(x.v2_status)}</span> <span class="stat">AI 评分 ${q.total_score ?? '—'}/100 · 规则版本 ${esc(q.qa_version || '旧版')}</span></div>
       ${pending ? `<div class="warnbox">${reasons.map(esc).join('<br>')}</div>` : ''}
       <div class="rbody"><div class="rcands">${atts.map(a => { const aq = a.qa || {}; return `<label class="rcand ${a.attempt === sel ? 'on' : ''}">
           <video src="${F(a.path)}" controls preload="none" ${a.keyframe ? `poster="${F(a.keyframe)}"` : ''}></video>
@@ -585,14 +589,14 @@ function reviewHTML() {
         <div class="rinfo"><p class="stat">画面：${esc(x.action || '')}</p>${x.narration ? `<p class="stat">旁白：${esc(x.narration)}</p>` : ''}${x.dialogue ? `<p class="stat">台词：${esc(x.speaker || '')} ${esc(x.dialogue)}</p>` : ''}
           ${(q.sampled_frames || []).length ? `<div class="hist">${q.sampled_frames.map(f => `<img src="${F(f)}" data-zoom="${F(f)}">`).join('')}</div>` : ''}
           ${judgeHTML(q)}</div></div>
-      ${pending ? `<div class="rform"><input data-rf="reviewer" data-sid="${x.id}" placeholder="审核人" value="${esc(S.reviewer || '')}" style="width:120px">
-        <input data-rf="reason" data-sid="${x.id}" placeholder="结论理由（必填）" style="flex:1">
-        <input data-rf="fix" data-sid="${x.id}" placeholder="修复要求（判失败时可填）" style="flex:1"></div>
-      <div class="ops"><button class="btn sm pri" data-x="hrev" data-d="pass" data-sid="${x.id}">人工通过（采用所选候选）</button>
+      ${pending ? `<div class="rform"><input data-rf="reviewer" data-sid="${x.id}" placeholder="审核人" value="${esc(dx.reviewer ?? S.reviewer ?? '')}" style="width:120px">
+        <input data-rf="reason" data-sid="${x.id}" placeholder="结论理由（必填）" value="${esc(dx.reason ?? '')}" style="flex:1">
+        <input data-rf="fix" data-sid="${x.id}" placeholder="修复要求（判失败时可填）" value="${esc(dx.fix ?? '')}" style="flex:1"></div>
+      <div class="ops rops"><button class="btn sm pri" data-x="hrev" data-d="pass" data-sid="${x.id}">人工通过（采用所选候选）</button>
         <button class="btn sm" data-x="hrev" data-d="fail" data-sid="${x.id}">人工判失败</button>
         <button class="btn sm" data-x="hrev" data-d="fail" data-regen="1" data-sid="${x.id}" ${disabled()}>判失败并重新生成</button>
         <button class="btn sm ghost" data-x="hrev" data-d="script_issue" data-sid="${x.id}">标记为剧本问题</button></div>` : ''}
-      ${(x.review_log || []).length ? `<div class="rlog">${x.review_log.map(r => `<div>${new Date(r.ts * 1000).toLocaleString()} · ${esc(r.reviewer)} · ${esc(r.decision)} · ${esc(r.status_before)} → ${esc(r.status_after)} · 候选 #${esc(r.attempt ?? '')} · ${esc(r.reason)}${r.fix_request ? ' · 修复要求：' + esc(r.fix_request) : ''}</div>`).join('')}</div>` : ''}
+      <div class="rlog" ${(x.review_log || []).length ? '' : 'hidden'}>${(x.review_log || []).map(r => `<div>${new Date(r.ts * 1000).toLocaleString()} · ${esc(r.reviewer)} · ${esc(r.decision)} · ${esc(r.status_before)} → ${esc(r.status_after)} · 候选 #${esc(r.attempt ?? '')} · ${esc(r.reason)}${r.fix_request ? ' · 修复要求：' + esc(r.fix_request) : ''}</div>`).join('')}</div>
     </div>`;
   }).join('');
 }
@@ -644,7 +648,22 @@ async function loadAB() {
         <button class="btn sm ${it.choice === 'same' ? 'pri' : ''}" data-x="abPick" data-c="same" data-sid="${it.sid}">差不多</button>
         <button class="btn sm ${it.choice === 'right' ? 'pri' : ''}" data-x="abPick" data-c="right" data-sid="${it.sid}">右更好</button>
         <input data-abr="${it.sid}" placeholder="一句理由（可选）" value="${esc(drafts[it.sid] ?? it.reason ?? '')}" style="flex:1"></div></div>`).join('')}`;
-  $$('[data-abr]', box).forEach(inp => inp.oninput = () => { S.abDraft = { ...(S.abDraft || {}), [inp.dataset.abr]: inp.value }; });
+  $$('[data-abr]', box).forEach(inp => {
+    inp.oninput = () => { S.abDraft = { ...(S.abDraft || {}), [inp.dataset.abr]: inp.value }; };
+    inp.onfocus = () => { S.abActive = inp.dataset.abr; };
+    inp.onkeydown = e => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        const row = inp.closest('[data-abrow]');
+        const curBtn = $('.btn.pri[data-x="abPick"]', row);
+        if (curBtn) curBtn.click();
+        const nextRow = $$('[data-abrow]', box).find(r => r.dataset.abrow > inp.dataset.abr && !$('.btn.pri[data-x="abPick"]', r))
+          || $$('[data-abrow]', box).find(r => r.dataset.abrow > inp.dataset.abr);
+        if (nextRow) { nextRow.scrollIntoView({ behavior: 'smooth', block: 'center' }); $('[data-abr]', nextRow)?.focus(); }
+      }
+    };
+  });
+  $$('[data-abrow]', box).forEach(r => { r.onmouseenter = () => { S.abActive = r.dataset.abrow; }; });
 }
 
 // ---- film
@@ -657,7 +676,7 @@ function filmHTML() {
     ${o.bgm_note ? `<div class="warnbox">${esc(o.bgm_note)}</div>` : ''}
     ${o.video ? `<video src="${F(o.video)}" controls ${o.cover ? `poster="${F(o.cover)}"` : ''}></video>
       <div class="info"><span class="stat">时长 ${o.duration}s${o.resolution ? ' · ' + o.resolution : ''}${o.size_mb ? ' · ' + o.size_mb + ' MB' : ''}${o.bgm ? ' · 配乐：' + ({ uploaded: '已上传', ai: 'AI 生成' }[o.bgm] || '程序合成') : ''}${o.loudness && o.loudness.lufs != null ? ` · 响度 ${o.loudness.lufs} LUFS` : ''}</span><span class="stat">${o.shots} 个镜头 · ${o.real_shots} 个为 AI 生成视频${o.real_shots < o.shots ? '，其余为动态分镜' : ''}</span>
-      <a class="btn" href="${F(o.video)}" download="${esc(p.title)}.mp4">⬇ 下载 MP4</a><a class="btn" href="${F(o.srt)}" download="${esc(p.title)}.srt">⬇ 字幕 SRT</a></div>`
+      <a class="btn" href="${F(o.video)}" download="${esc(p.title)}.mp4">⬇ 下载 MP4</a><a class="btn" href="${F(o.srt)}" download="${esc(p.title)}.srt">⬇ 字幕 SRT</a><a class="btn" href="/api/projects/${p.id}/bundle.zip" download="${esc(p.title || p.id)}_bundle.zip">📦 导出成片包 (ZIP)</a></div>`
       : `<div class="empty"><b>还没有成片</b>${p.shots.length ? '分镜已就绪，点击下方「合成成片」即可（没有视频的镜头会自动用首帧做动态分镜）。' : '完成分镜后由剪辑 Agent 拼接、混音、加字幕。'}</div>`}
     <div class="toolbar" style="margin-top:14px">
       <button class="btn pri" data-act="assemble" ${disabled()} ${p.shots.length ? '' : 'hidden'}>${o.video ? '重新合成' : '合成成片'}</button>
@@ -676,6 +695,7 @@ function psettingsHTML() {
     <div class="row"><label>目标时长（秒）</label><input type="number" data-ps="target_duration" value="${st.target_duration}" min="10" max="300"></div>
     <div class="row"><label>叙事方式</label><select data-ps="narrative_mode">${[['dialogue','对白演绎'],['narration','旁白解说'],['first_person','第一人称解说']].map(([k, v]) => `<option value="${k}" ${st.narrative_mode === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
     <div class="row"><label>旁白音色</label><select data-ps="narrator_voice"><option value="">默认</option>${S.meta.voices.map(v => `<option value="${esc(v.id)}" ${st.narrator_voice === v.id ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}</select></div>
+    <div class="row"><label>同场景尾帧衔接</label><input type="checkbox" data-ps="chain_last_frame" ${st.chain_last_frame ? 'checked' : ''} style="justify-self:start"></div>
     <h3>视觉风格 <span class="stat">当前：${esc(st.style_name || '未指定')}</span></h3>
     <div class="stylegrid">${S.meta.styles.map(s => `<div data-style="${s.id}" class="${st.style_id === s.id ? 'on' : ''}">${esc(s.name_zh)}<small>${esc(s.subtitle_zh || '')}</small></div>`).join('')}</div>
     <h3>画风提示词（可自定义）</h3><textarea data-ps="style_prompt" rows="3">${esc(st.style_prompt)}</textarea>
@@ -759,6 +779,12 @@ function bindPanel() {
         }
         return toast(sm.complete ? '全部镜头已对比，结果已导出' : `${sid} 已记录`);
       }
+      if (x === 'cloneV3') {
+        const res = await api('POST', `/api/projects/${pid}/clone`, { keep_keyframes: true, keep_voices: true });
+        toast(`已克隆 V3 项目：${res.title}`);
+        location.hash = `#/agent/${res.id}`;
+        return;
+      }
       if (x === 'hrev') {
         const sid = t.dataset.sid; const v = f => ($(`[data-rf="${f}"][data-sid="${sid}"]`) || {}).value || '';
         const r = $(`input[name="rc_${sid}"]:checked`);
@@ -767,9 +793,32 @@ function bindPanel() {
         if (!body.reason) return toast('请填写结论理由');
         S.reviewer = body.reviewer;
         const res = await api('POST', `/api/projects/${pid}/shots/${sid}/review`, body);
-        toast(res.regenerating ? `${sid} 已判失败，正在重新生成` : `${sid}：${res.record.status_after}`); return poll();
+        if (S.revDraft) delete S.revDraft[sid];
+        toast(res.regenerating ? `${sid} 已判失败，正在重新生成` : `${sid}：${res.record.status_after}`);
+        if (res.regenerating) return poll();
+        // V3 §5.1: update the reviewed card in-place so unsaved comments on other cards are never wiped
+        const card = $(`[data-rcard="${sid}"]`);
+        if (card) {
+          const rec = res.record;
+          const rtag = $('.rtag', card); if (rtag) rtag.innerHTML = v2tag(rec.status_after);
+          $('.rform', card)?.remove(); $('.rops', card)?.remove(); $('.warnbox', card)?.remove();
+          const log = $('.rlog', card);
+          if (log) {
+            log.hidden = false;
+            log.innerHTML += `<div>${new Date(rec.ts * 1000).toLocaleString()} · ${esc(rec.reviewer)} · ${esc(rec.decision)} · ${esc(rec.status_before)} → ${esc(rec.status_after)} · 候选 #${esc(rec.attempt ?? '')} · ${esc(rec.reason)}${rec.fix_request ? ' · 修复要求：' + esc(rec.fix_request) : ''}</div>`;
+          }
+        }
+        return;
       }
     } catch (err) { toast(err.message); }
+  });
+  body.addEventListener('input', e => {
+    const t = e.target;
+    if (t.dataset && t.dataset.rf) {
+      const sid = t.dataset.sid;
+      S.revDraft = { ...(S.revDraft || {}), [sid]: { ...((S.revDraft || {})[sid] || {}), [t.dataset.rf]: t.value } };
+      if (t.dataset.rf === 'reviewer') S.reviewer = t.value;
+    }
   });
   body.addEventListener('change', async e => {
     const t = e.target; const pid = S.pid;
@@ -789,7 +838,8 @@ function bindPanel() {
       } else if (t.dataset.af) {
         await api('PATCH', `/api/projects/${pid}/anchors/${t.dataset.aid}`, { [t.dataset.af]: t.value });
       } else if (t.dataset.ps) {
-        let v = t.value; if (t.dataset.ps === 'target_duration') v = +v;
+        let v = t.type === 'checkbox' ? t.checked : t.value;
+        if (t.dataset.ps === 'target_duration') v = +v;
         await api('PATCH', `/api/projects/${pid}/settings`, { [t.dataset.ps]: v });
       } else if (t.id === 'vmode') {
         S.meta.settings = await api('POST', '/api/settings', { video_mode: t.value });
@@ -852,17 +902,19 @@ async function renderSettings() {
     ${row('llm_model', 'LLM 模型', '需要支持 function calling。')}
     ${row('llm_fallback_models', '备用模型', '逗号分隔，主模型不可用时依次尝试')}
     ${row('vl_model', '视觉模型', '用于识别上传图片、质检分镜')}
-    <h3>生成模型</h3>
+    <h3>生成模型（V3 质量优先）</h3>
     ${row('image_model', '图像模型', 'wan2.7-image-pro / wan2.7-image / qwen-image-2.0-pro（支持多参考图保持一致性）')}
-    ${row('video_model', '图生视频模型', 'wan2.7-i2v（支持驱动音频对口型）/ happyhorse-1.0-i2v')}
+    ${row('video_model', '主视频模型', 'wan3.0-video-prime / wan3.0-video / wan2.7-i2v')}
+    ${row('video_fallback_model', '备用视频模型', '当主模型不支持首尾帧或口型参数时自动回退（推荐 wan3.0-video 或 wan2.7-i2v）')}
     ${row('r2v_model', '参考生视频模型', 'wan2.7-r2v / happyhorse-1.0-r2v')}
-    ${row('video_resolution', '视频分辨率', '', 'text', [['720P', '720P（省钱）'], ['1080P', '1080P']])}
-    ${row('tts_model', '配音模型', 'qwen3-tts-flash')}
+    ${row('video_resolution', '视频分辨率', '', 'text', [['1080P', '1080P（V3 默认高清）'], ['720P', '720P']])}
+    ${row('tts_model', '配音模型', 'qwen3-tts-instruct-flash（带表演情绪指令，自动回退 qwen3-tts-flash）')}
     ${row('narrator_voice', '默认旁白音色', '', 'text', S.meta.voices.map(v => [v.id, v.name]))}
     <h3>行为</h3>
     ${row('media_mode', '生成模式', '', 'text', [['auto', '自动（有 Key 用真实模型）'], ['real', '真实模型'], ['mock', '模拟（不花钱，用于调试流程）']])}
     ${row('video_mode', '镜头视频方式', '', 'text', [['i2v', '首帧图生视频（推荐，一致性最好）'], ['r2v', '参考图生视频'], ['animatic', '动态分镜（免费，Ken Burns）']])}
-    ${row('dialogue_audio', '台词音频', '', 'text', [['tts_drive', 'TTS 配音驱动口型（推荐）'], ['overlay', 'TTS 后期叠加'], ['native', '视频模型原生生成台词']])}
+    ${row('lipsync_strategy', '台词口型策略（V3）', '远景/背影镜头会自动改为后期叠加配音，避免强行张嘴崩脸', 'text', [['auto', '自动择优（先试主模型驱动，回退口型/2.7）'], ['wan3_drive', 'Wan 3.0 音频驱动（不支持时回退）'], ['wan3_native', 'Wan 3.0 原生对白口型'], ['post_lipsync', 'Wan 3.0 画面 + VideoRetalk 口型后处理'], ['tts_drive', '固定 Wan 2.7 音频驱动口型'], ['overlay', '纯画面 + TTS 后期混音']])}
+    ${row('chain_last_frame', '同场景尾帧衔接', '同一场景连续镜头把上一镜尾帧作为连续性参考图', 'checkbox')}
     ${row('keyframe_review', '质检 Agent', '用视觉模型检查首帧与主体一致性，不合格自动重画一次（更贵更慢）', 'checkbox')}
     ${row('burn_subtitles', '烧录字幕', '', 'checkbox')}
     ${row('auto_bgm', '自动配乐', '未上传配乐时自动加配乐', 'checkbox')}
@@ -875,12 +927,13 @@ async function renderSettings() {
     <div class="toolbar" style="margin-top:20px"><button class="btn pri" id="saveSet">保存</button><button class="btn" id="testSet">测试连接</button><span class="stat" id="testRes"></span></div>
   </div>
   <div class="form" id="v2tools">
+    <h3>模型能力探测（V3 质量优先）</h3><div id="probeBox" class="stat">加载中…</div>
     <h3>首页封面</h3><div id="coverBox" class="stat">加载中…</div>
     <h3>服务状态</h3><div id="svcBox" class="stat">加载中…</div>
-    <h3>模型对比（Wan 3.0 / Wan 2.7）</h3><div id="mcBox" class="stat">加载中…</div>
+    <h3>模型盲选对比（Wan 3.0 Prime / Wan 3.0 / Wan 2.7）</h3><div id="mcBox" class="stat">加载中…</div>
     <h3>质检校准</h3><div id="calBox" class="stat">加载中…</div>
   </div></div>`;
-  loadCovers(); loadService(); loadModelCompare(); loadCalibration();
+  loadProbe(); loadCovers(); loadService(); loadModelCompare(); loadCalibration();
   $('#v2tools').onclick = v2toolsClick;
   $('#saveSet').onclick = async () => {
     const patch = {};
@@ -927,16 +980,28 @@ async function loadService() {
     <p>关闭浏览器标签页不会中断后台任务。</p>
     <div class="toolbar"><button class="btn danger" data-v2="stop">停止服务</button><button class="btn" data-v2="stopAfter">等待当前运行结束后停止</button></div>`;
 }
+async function loadProbe() {
+  const box = $('#probeBox'); if (!box) return;
+  const d = await api('GET', '/api/model_probe');
+  const j = d.job || {}; const rep = d.report;
+  const entries = rep ? Object.entries(rep.models || {}) : [];
+  box.innerHTML = `<div class="toolbar"><button class="btn pri" data-v2="probeRun" ${j.running ? 'disabled' : ''}>探测当前 Key 可用旗舰模型并自动启用</button>
+    <span>${j.running ? `探测中 ${j.done}/${j.total}` : rep ? `最近探测：${new Date(rep.probed_at * 1000).toLocaleString()}` : '尚未执行探测'}${j.error ? ` · ${esc(j.error)}` : ''}</span></div>
+    ${entries.length ? `<table class="tbl"><tr><th>模型</th><th>类别</th><th>可用</th><th>耗时</th></tr>${entries.map(([m, v]) => `<tr><td>${esc(m)}</td><td>${esc(v.kind || '')}</td><td>${v.available ? '<span class="tag ok">可用</span>' : '<span class="tag err">不可用</span>'}</td><td>${v.elapsed_s != null ? v.elapsed_s + 's' : '—'}</td></tr>`).join('')}</table>` : ''}`;
+  if (j.running) setTimeout(loadProbe, 2500);
+}
 async function loadModelCompare() {
   const box = $('#mcBox'); if (!box) return;
   const d = await api('GET', '/api/model_compare');
   const r = d.latest; const j = d.job;
   const projs = await api('GET', '/api/projects');
   box.innerHTML = `<div class="toolbar"><select id="mcProj">${projs.map(p => `<option value="${p.id}">${esc(p.title)} (${p.id})</option>`).join('')}</select>
-      <button class="btn" data-v2="mcRun" ${j.running ? 'disabled' : ''}>运行对比（3 类镜头 × 2 个模型，上限 ¥40）</button>
+      <select id="mcPair"><option value="wan3.0-video,wan3.0-video-prime">Wan 3.0 vs Wan 3.0 Prime</option><option value="wan2.7-i2v,wan3.0-video">Wan 2.7 vs Wan 3.0</option></select>
+      <select id="mcRes"><option value="1080P">1080P</option><option value="720P">720P</option></select>
+      <button class="btn" data-v2="mcRun" ${j.running ? 'disabled' : ''}>运行对比（3 类镜头 × 2 模型）</button>
       <span>${j.running ? `进行中 ${j.done}/${j.total}` : ''}${j.error ? ` · ${esc(j.error)}` : ''} · 当前路由：${Object.keys(d.routes).length ? esc(JSON.stringify(d.routes)) : '无（全部用默认模型）'}</span></div>
-    ${r ? `<p>最近一次：${esc(r.run_id)} · 已用约 ¥${r.spent_cny}${r.error ? ' · ' + esc(r.error) : ''}</p>
-      ${r.items.map(it => `<div class="abrow"><div class="abh"><b>${{ portrait: '人物特写', state_change: '状态变化', scenic: '大场景空镜' }[it.type] || it.type}</b> <span>${esc(it.shot)}</span></div>
+    ${r ? `<p>最近一次：${esc(r.run_id)}（${esc((r.models || []).join(' vs '))} · ${esc(r.resolution || '720P')}） · 已用约 ¥${r.spent_cny}${r.error ? ' · ' + esc(r.error) : ''}</p>
+      ${r.items.map(it => `<div class="abrow" data-mcrow="${it.type}"><div class="abh"><b>${{ portrait: '人物特写', state_change: '状态变化', scenic: '大场景空镜' }[it.type] || it.type}</b> <span>${esc(it.shot)}</span></div>
         <div class="abpair">${it.left ? `<video src="${esc(it.left)}" controls preload="metadata"></video>` : '<div class="ph">生成失败</div>'}${it.right ? `<video src="${esc(it.right)}" controls preload="metadata"></video>` : '<div class="ph">生成失败</div>'}</div>
         <div class="ops">${['left', 'same', 'right'].map(c => `<button class="btn sm ${it.choice === c ? 'pri' : ''}" data-v2="mcPick" data-run="${r.run_id}" data-type="${it.type}" data-c="${c}">${{ left: '左更好', same: '差不多', right: '右更好' }[c]}</button>`).join('')}</div></div>`).join('')}
       ${r.revealed ? `<p>揭晓：${r.revealed.map(x => `${x.type} 左=${esc(x.left_model)}`).join('；')}</p><button class="btn" data-v2="mcApply" data-run="${r.run_id}">按选择设置路由</button>` : ''}` : '<p>还没有对比结果。</p>'}`;
@@ -948,22 +1013,52 @@ async function loadCalibration() {
   const rows = Object.entries(d.by_check);
   box.innerHTML = `<p>人工标注 ${d.labels} 条。某类模型检查在至少 ${d.gate.min_labels} 条上精确率 ≥ ${d.gate.min_precision} 才能单独判失败。</p>
     ${rows.length ? `<table class="tbl"><tr><th>检查</th><th>提示数</th><th>精确率</th><th>召回率</th><th>可自动判失败</th></tr>${rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${v.flagged}</td><td>${v.precision ?? '—'}</td><td>${v.recall ?? '—'}</td><td>${v.may_autofail ? '是' : '否'}</td></tr>`).join('')}</table>` : ''}
-    ${Object.entries(d.state_models).map(([m, v]) => `<p>${esc(m)} 与人工一致率 ${v.agreement ?? '—'}（${v.n} 条）</p>`).join('')}`;
+    ${Object.entries(d.state_models || {}).map(([m, v]) => `<p>状态复核 ${esc(m)} 与人工一致率 ${v.agreement ?? '—'}（${v.n} 条）</p>`).join('')}
+    ${Object.entries(d.lipsync_models || {}).map(([m, v]) => `<p>口型评委 ${esc(m)} 与人工一致率 ${v.agreement ?? '—'}（${v.n} 条）</p>`).join('')}`;
 }
 async function v2toolsClick(e) {
   const t = e.target.closest('[data-v2],[data-zoom]'); if (!t) return;
   try {
     if (t.dataset.zoom) return lightbox(t.dataset.zoom);
     const a = t.dataset.v2;
+    if (a === 'probeRun') { await api('POST', '/api/model_probe', { apply: true }); toast('开始探测可用旗舰模型…'); return loadProbe(); }
     if (a === 'genAll') { const d = await api('GET', '/api/covers'); const ids = d.skills.filter(k => !k.cover).map(k => k.id); if (!ids.length) return toast('每个技能都已选定封面'); await api('POST', '/api/covers/generate', { skills: ids, n: 3 }); toast('开始生成封面候选'); return loadCovers(); }
     if (a === 'gen') { await api('POST', '/api/covers/generate', { skills: [t.dataset.skill], n: 3 }); toast('开始生成'); return loadCovers(); }
     if (a === 'pick') { const by = S.reviewer || prompt('挑选人', 'Leo') || ''; S.reviewer = by; await api('POST', '/api/covers/select', { skill: t.dataset.skill, file: t.dataset.file, reviewer: by }); S.meta = await api('GET', '/api/meta'); toast('封面已更新'); return loadCovers(); }
     if (a === 'stop') { if (!confirm('确定停止本地服务？停止后需要重新运行 start 才能使用。')) return; await api('POST', '/api/service/stop', {}); return toast('服务即将停止'); }
     if (a === 'stopAfter') { const r = await api('POST', '/api/service/stop', { when: 'after_runs' }); return toast(`将在 ${r.waiting_for} 个运行结束后停止`); }
-    if (a === 'mcRun') { await api('POST', '/api/model_compare/run', { project: $('#mcProj').value }); toast('对比已开始'); return loadModelCompare(); }
-    if (a === 'mcPick') { await api('POST', `/api/model_compare/${t.dataset.run}/choose`, { type: t.dataset.type, choice: t.dataset.c }); return loadModelCompare(); }
+    if (a === 'mcRun') { await api('POST', '/api/model_compare/run', { project: $('#mcProj').value, models: $('#mcPair').value, resolution: $('#mcRes').value }); toast('对比已开始'); return loadModelCompare(); }
+    if (a === 'mcPick') {
+      await api('POST', `/api/model_compare/${t.dataset.run}/choose`, { type: t.dataset.type, choice: t.dataset.c });
+      const row = $(`[data-mcrow="${t.dataset.type}"]`);
+      if (row) $$('[data-v2="mcPick"]', row).forEach(b => b.classList.toggle('pri', b.dataset.c === t.dataset.c));
+      if ($$('[data-mcrow]').every(r => $('.btn.pri[data-v2="mcPick"]', r))) return loadModelCompare();
+      return toast(`${t.dataset.type} 已记录`);
+    }
     if (a === 'mcApply') { const r = await api('POST', `/api/model_compare/${t.dataset.run}/apply`); toast('路由：' + JSON.stringify(r.routes)); return loadModelCompare(); }
   } catch (err) { toast(err.message); }
 }
+
+// V3 §5.2: keyboard shortcuts for Blind A/B (1/2/3 = Left/Same/Right, Space = play/pause pair)
+document.addEventListener('keydown', e => {
+  if (!S.pid || S.tab !== 'ab') return;
+  const tag = (document.activeElement || {}).tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  const rows = $$('[data-abrow]');
+  if (!rows.length) return;
+  const row = rows.find(r => r.dataset.abrow === S.abActive)
+    || rows.find(r => !$('.btn.pri[data-x="abPick"]', r))
+    || rows[0];
+  if (e.key === ' ') {
+    e.preventDefault();
+    const vids = $$('video', row);
+    const anyPlaying = vids.some(v => !v.paused);
+    vids.forEach(v => { if (anyPlaying) v.pause(); else v.play().catch(() => {}); });
+  } else if (e.key === '1' || e.key === '2' || e.key === '3') {
+    e.preventDefault();
+    const c = { '1': 'left', '2': 'same', '3': 'right' }[e.key];
+    $(`[data-x="abPick"][data-c="${c}"]`, row)?.click();
+  }
+});
 
 boot();

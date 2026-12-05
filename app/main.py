@@ -11,15 +11,15 @@ from pathlib import Path
 mimetypes.add_type("image/webp", ".webp")
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import ab, calibration, llm, pipeline, qa, runs, settings, store
+from . import ab, calibration, eval_bridge, llm, pipeline, qa, runs, settings, store
 from .agents import orchestrator as orch
 from .agents import skills as sk
 from .providers.dashscope import VOICES, DashScope
 from .tools import covers as covers_tool
-from .tools import model_compare
+from .tools import model_compare, probe_models
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 STARTED = time.time()
@@ -207,7 +207,8 @@ async def upload(pid: str, file: UploadFile = File(...), note: str = Form("")):
 def patch_settings(pid: str, body: dict = Body(...)):
     with store.edit(pid) as p:
         st = p["settings"]
-        for k in ("aspect", "target_duration", "narrative_mode", "style_prompt", "negative_prompt", "narrator_voice"):
+        for k in ("aspect", "target_duration", "narrative_mode", "style_prompt", "negative_prompt",
+                  "narrator_voice", "chain_last_frame"):
             if k in body:
                 st[k] = body[k]
         if body.get("style_id"):
@@ -521,12 +522,63 @@ def cover_candidate(skill: str, name: str):
     return FileResponse(f)
 
 
-# ------------------------------------------------------------------ model comparison (spec §11)
+# ------------------------------------------------------------------ V3 clone, bundle & Eval Studio bridge (V3 §5.3, §5.4, §6)
+@app.post("/api/projects/{pid}/clone")
+def clone_project(pid: str, body: dict = Body(default={})):
+    _p(pid)
+    cloned = pipeline.clone_project_v3(
+        pid,
+        title=str(body.get("title") or ""),
+        keep_keyframes=bool(body.get("keep_keyframes", True)),
+        keep_voices=bool(body.get("keep_voices", True)),
+    )
+    return {"id": cloned["id"], "title": cloned["title"], "source_project": cloned["source_project"]}
+
+
+@app.get("/api/projects/{pid}/bundle.zip")
+def download_bundle(pid: str):
+    _p(pid)
+    data = pipeline.export_bundle_zip(pid)
+    return Response(
+        content=data,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{pid}_bundle.zip"'},
+    )
+
+
+@app.post("/api/projects/{pid}/export_eval")
+def export_eval(pid: str, body: dict = Body(default={})):
+    _p(pid)
+    return eval_bridge.export_jsonl(pid, body.get("out_path") or None)
+
+
+@app.get("/api/projects/{pid}/export_eval.jsonl")
+def download_eval_jsonl(pid: str):
+    _p(pid)
+    res = eval_bridge.export_jsonl(pid)
+    return FileResponse(res["path"], media_type="application/x-ndjson", filename=f"{pid}_eval_export.jsonl")
+
+
+# ------------------------------------------------------------------ V3 model capability probe (V3 §2.2)
+@app.get("/api/model_probe")
+def get_model_probe():
+    return {"job": dict(probe_models.STATE), "report": probe_models.load_cached(),
+            "warnings": settings.model_warnings()}
+
+
+@app.post("/api/model_probe")
+def run_model_probe(body: dict = Body(default={})):
+    if not probe_models.probe_async(apply=bool(body.get("apply", True))):
+        raise HTTPException(409, "模型能力探测正在进行中")
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ model comparison (spec §11, V3 §3.1)
 @app.get("/api/model_compare")
 def mc_status():
     r = model_compare.latest()
-    return {"job": dict(model_compare.STATE), "latest": r and {**{k: r.get(k) for k in ("run_id", "project", "spent_cny",
-                                                                                       "error", "routes_applied", "started", "ended")},
+    return {"job": dict(model_compare.STATE), "latest": r and {**{k: r.get(k) for k in ("run_id", "project", "models", "resolution",
+                                                                                       "spent_cny", "error", "routes_applied", "started", "ended")},
                                                                 "items": model_compare.blind_view(r),
                                                                 "revealed": [{"type": i["type"], "left_model": i["left_model"],
                                                                               "clips": i["clips"]} for i in r.get("items", [])]
@@ -537,7 +589,11 @@ def mc_status():
 @app.post("/api/model_compare/run")
 def mc_run(body: dict = Body(...)):
     _p(body.get("project", ""))
-    if not model_compare.run_async(body["project"], float(body.get("budget", 40))):
+    models = body.get("models")
+    if isinstance(models, str) and models.strip():
+        models = [x.strip() for x in models.split(",") if x.strip()]
+    if not model_compare.run_async(body["project"], float(body.get("budget", 60)), models=models,
+                                   resolution=str(body.get("resolution") or "1080P")):
         raise HTTPException(409, "对比正在进行中")
     return {"ok": True}
 
@@ -580,6 +636,8 @@ def _active_runs() -> list[dict]:
         out.append({"project": "", "run": {"label": "首页封面生成", "progress": dict(covers_tool.STATE)}})
     if model_compare.STATE["running"]:
         out.append({"project": "", "run": {"label": "模型对比", "progress": dict(model_compare.STATE)}})
+    if probe_models.STATE["running"]:
+        out.append({"project": "", "run": {"label": "模型能力探测", "progress": dict(probe_models.STATE)}})
     return out
 
 
