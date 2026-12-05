@@ -29,24 +29,23 @@ from PIL import Image
 from . import llm, media, settings, store
 from .providers.dashscope import redact_secrets
 
-# Spec §9.3 standard status names
-STATUSES = (
-    "Pending",
-    "Generating",
-    "Processing",
-    "QA Running",
-    "QA Passed",
-    "Failed",
-    "Manual Review",
-    "Completed",
-)
-# V2.2 additions: a human decision on a Manual Review shot (spec §9.3.1)
-HUMAN_PASSED = "QA Passed (Human)"
-SCRIPT_REVISION = "Script Revision"
+# Spec (third revision) §5.3: seven statuses whose names say what they mean
+PENDING, GENERATING, CHECKING = "Pending", "Generating", "Checking"
+PASSED, NEEDS_REVIEW, FAILED = "Passed", "Needs Review", "Failed"
+APPROVED, REJECTED, SCRIPT_ISSUE = "Approved", "Rejected", "Script Issue"
+STATUSES = (PENDING, GENERATING, CHECKING, PASSED, NEEDS_REVIEW, FAILED, APPROVED, REJECTED, SCRIPT_ISSUE)
+HUMAN_STATUSES = (APPROVED, REJECTED, SCRIPT_ISSUE)
+# old names (V2.0-V2.2) -> new names; migration rewrites status fields only, never QA records
+LEGACY_STATUS = {"QA Passed": PASSED, "Manual Review": NEEDS_REVIEW, "QA Passed (Human)": APPROVED,
+                 "Script Revision": SCRIPT_ISSUE, "QA Running": CHECKING, "Processing": GENERATING, "Completed": PASSED}
+# kept as aliases so older call sites keep working
+HUMAN_PASSED = APPROVED
+SCRIPT_REVISION = SCRIPT_ISSUE
 
 # Version of the QA rules, prompts and thresholds. Scores from different versions are never
-# compared directly: older candidates are re-scored first (spec §5.4, R5).
-QA_VERSION = "2.2.2"
+# compared directly: older candidates are re-scored first.
+QA_VERSION = "3.0.0"
+SPEECH_MIN_SIMILARITY = 0.85
 
 DEFAULT_WEIGHTS = {
     "visual_quality": 20.0,
@@ -68,6 +67,7 @@ UNIT_COST_CNY = {
     "omni_qa": 0.04,
     "llm_rewrite": 0.02,
     "asr": 0.01,
+    "music": 0.10,
 }
 
 
@@ -292,6 +292,8 @@ def evaluate_keyframe(pid: str | None, project: dict, shot: dict, keyframe_path:
             "stage": "keyframe",
             "file_check": {"passed": False, **file_info},
             "hard_fail_reasons": file_issues,
+            "l1_failures": file_issues,
+            "flags": [],
             "issues": file_issues,
             "fix_prompt": shot.get("image_prompt") or shot.get("action", ""),
             "not_evaluated": ["temporal_consistency", "audio_visual_consistency"],
@@ -451,18 +453,44 @@ def evaluate_audio_omni(pid: str | None, audio_source: str | Path, *, expected_s
 
 # ====================================================================== V2 status mapping
 def v2_status_for(q: dict | None, *, budget_stopped: bool = False) -> str:
-    """One place that turns a QA result into a V2 status (spec §9.3).
+    """One place that turns a QA result into a status (spec §5.3).
 
-    A result the judges disagree on (``needs_review``) is never shown as passed or failed:
-    it goes to a human. Hard failures confirmed by a second look stay Failed."""
+    Failed: an L1 check failed, or a gated model check confirmed a failure.
+    Needs Review: L1 passed but a model raised a flag, or the run stopped at the budget cap.
+    Passed: L1 passed and no flags."""
     q = q or {}
-    if q.get("needs_review") and not q.get("hard_fail"):
-        return "Manual Review"
+    if q.get("hard_fail"):
+        return NEEDS_REVIEW if budget_stopped else FAILED
+    if q.get("needs_review") or q.get("flags") or budget_stopped:
+        return NEEDS_REVIEW
     if q.get("passed"):
-        return "QA Passed"
-    if budget_stopped or (not q.get("hard_fail") and float(q.get("total_score") or 0) >= 65):
-        return "Manual Review"
-    return "Failed"
+        return PASSED
+    # results from before the flag model (no "flags" key): fall back to the score
+    return NEEDS_REVIEW if float(q.get("total_score") or 0) >= 65 else FAILED
+
+
+def normalize_status(st: str | None) -> str | None:
+    return LEGACY_STATUS.get(st, st) if st else st
+
+
+def speech_matches(pid: str | None, audio: Path, expected: str) -> dict:
+    """L1 speech check: ASR text vs the script line, character similarity (spec §5.2)."""
+    import difflib
+    import re as _re
+    from . import timing
+    try:
+        asr = timing.asr_words(pid, audio)
+    except BudgetExceededError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        return {"evaluated": False, "reason": f"ASR 失败: {str(e)[:120]}"}
+    if not asr.get("ok"):
+        return {"evaluated": False, "reason": asr.get("reason", "ASR 不可用")}
+    norm = lambda t: _re.sub(r"[\s\W_]+", "", t or "")  # noqa: E731
+    heard = asr.get("text") or "".join(w.get("text", "") for w in asr.get("words") or [])
+    sim = difflib.SequenceMatcher(None, norm(expected), norm(heard)).ratio() if norm(expected) else 1.0
+    return {"evaluated": True, "similarity": round(sim, 3), "heard": heard, "expected": expected,
+            "model": asr.get("model", "")}
 
 
 def _rel(pid: str | None, path: Path) -> str:
@@ -775,6 +803,8 @@ VIDEO_QA_PROMPT = """你是严格的电影成片分镜质检评委（Multi-Frame
   "contradiction_scope": "end|persistent|none"（state_contradiction 为 true 时填写：问题在结束状态填 end；问题是某个应当全程保持的状态没有保持（例如前半段就出现了不该出现的东西）填 persistent；无矛盾填 none）,
   "contradiction_claim": "state_contradiction 为 true 时，用一句话写出具体是什么状态、在哪一段画面与剧本矛盾；否则填空字符串",
   "severe_defect": true或false（严重画面崩坏/严重穿帮时为true）,
+  "has_text": true或false（画面中出现可读或乱码的文字、字幕以外的字样、Logo 或水印时为 true）,
+  "text_note": "has_text 为 true 时写明在哪一帧、什么位置",
   "frame_progression": "一句话客观描述图1首帧到图{n_frames}末帧实际看到的变化（特别是灯光/动作/表情状态）",
   "issues": ["具体问题1", "具体问题2"],
   "fix_suggestion": "若未达85分或存在矛盾，给出具体可执行的改进方案（如首帧怎么改、尾帧应是什么画面、视频动态怎么写）；达标则填空字符串"
@@ -802,6 +832,8 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
             "file_check": {"passed": False, **file_info},
             "state_contradiction": False,
             "hard_fail_reasons": file_issues,
+            "l1_failures": file_issues,
+            "flags": [],
             "issues": file_issues,
             "fix_suggestion": "重新生成视频文件",
             "qa_version": QA_VERSION,
@@ -837,6 +869,8 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
             "file_check": {"passed": False, **file_info},
             "state_contradiction": False,
             "hard_fail_reasons": ["无法从视频抽取有效首尾关键帧"],
+            "l1_failures": ["无法从视频抽取有效首尾关键帧"],
+            "flags": [],
             "issues": ["无法从视频抽取有效首尾关键帧"],
             "fix_suggestion": "重新生成视频",
             "qa_version": QA_VERSION,
@@ -874,92 +908,83 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
         })
 
     issues = [str(x) for x in (vlm_res.get("issues") or []) if x]
+    l1: list[str] = []                 # deterministic failures (spec §5.2 L1): the shot fails
+    flags: list[dict] = []             # model findings (L2): a person looks, unless the check is gated in
+    autofail = set(s.get("qa_autofail_checks") or [])
+
+    def flag(check: str, message: str, times: list | None = None) -> None:
+        flags.append({"check": check, "message": message, "times": list(times or [])})
+
     temp_score = float(vlm_res.get("temporal_consistency", 80))
     if unexpected_blacks:
         temp_score = max(0.0, temp_score - 35.0)
-        issues.append(f"FFmpeg 检测到非预期黑屏区间: {unexpected_blacks}")
+        l1.append("非预期黑屏：" + "，".join(f"{b['start']:.2f}–{b['end']:.2f}s" for b in unexpected_blacks))
     if severe_freezes:
         temp_score = max(0.0, temp_score - 25.0)
-        issues.append(f"FFmpeg 检测到长时画面冻结: {severe_freezes}")
+        l1.append("画面长时间冻结：" + "，".join(f"{f['start']:.2f}–{f['end']:.2f}s" for f in severe_freezes))
+    exp_dur = float(shot.get("duration") or 0)
+    if exp_dur and not shot.get("video_has_voice") and abs(dur - exp_dur) > max(0.5, exp_dur * 0.5):
+        l1.append(f"视频时长 {dur:.2f}s 与配置 {exp_dur:.1f}s 相差过大")
 
-    # [G] Audio-Visual Consistency
+    # [G] speech: ASR text vs script (L1), loudness sanity
     av_score: float | None = None
     audio_detail: dict[str, Any] = {"lip_sync": "Not Evaluated"}
     not_evaluated = ["lip_sync"]
-
     dlg_text = (shot.get("dialogue") or "").strip()
     narr_text = (shot.get("narration") or "").strip()
-    expected_total_voice = 0.0
-    if dlg_text and shot.get("audio") and pid:
-        ap = store.abspath(pid, shot["audio"])
-        if ap.exists():
-            expected_total_voice += shot.get("audio_len") or media.wav_duration(ap)
-    if narr_text and shot.get("narr_audio") and pid:
-        np_ = store.abspath(pid, shot["narr_audio"])
-        if np_.exists():
-            expected_total_voice += shot.get("narr_audio_len") or media.wav_duration(np_)
-
-    if dlg_text or narr_text:
-        av_score = 88.0
-        # Check voice duration vs video/shot duration
-        avail_dur = max(float(shot.get("duration") or 0), dur)
-        if expected_total_voice > avail_dur + 0.5:
-            av_score -= 25.0
-            issues.append(f"配音总时长（{expected_total_voice:.1f}s）超出镜头时长（{avail_dur:.1f}s），存在截断风险")
-        if check_audio and pid:
-            # Inspect spoken track (video itself if video_has_voice, else narr_audio / audio)
-            target_audio: Path | None = None
-            target_text = ""
-            if dlg_text and shot.get("video_has_voice") and glitches["has_audio"]:
-                target_audio = vpath
-                target_text = dlg_text
-            elif dlg_text and shot.get("audio"):
-                target_audio = store.abspath(pid, shot["audio"])
-                target_text = dlg_text
-            elif narr_text and shot.get("narr_audio"):
-                target_audio = store.abspath(pid, shot["narr_audio"])
-                target_text = narr_text
-            if target_audio and target_audio.exists():
-                omni = evaluate_audio_omni(pid, target_audio, expected_speech=target_text, action=shot.get("action", ""))
-                audio_detail = omni
-                if omni.get("evaluated") and omni.get("score") is not None:
-                    av_score = min(av_score, float(omni["score"])) if expected_total_voice > avail_dur + 0.5 else float(omni["score"])
-                    if omni.get("truncated"):
-                        av_score = min(av_score, 55.0)
-                        issues.append("音频评委检测到人声在句中突兀截断")
-                    if omni.get("speech_matches") is False:
-                        av_score = min(av_score, 60.0)
-                        issues.extend(str(x) for x in (omni.get("issues") or ["语音内容与剧本台词/旁白不一致"]))
+    if (dlg_text or narr_text) and check_audio and pid:
+        av_score = 90.0
+        checks = []
+        if dlg_text and shot.get("video_has_voice") and glitches["has_audio"]:
+            checks.append(("台词", vpath, dlg_text))
+        elif dlg_text and shot.get("audio"):
+            checks.append(("台词", store.abspath(pid, shot["audio"]), dlg_text))
+        if narr_text and shot.get("narr_audio"):
+            checks.append(("旁白", store.abspath(pid, shot["narr_audio"]), narr_text))
+        speech = []
+        for kind, src, want in checks:
+            if not Path(src).exists():
+                continue
+            r = speech_matches(pid, Path(src), want)
+            r["kind"] = kind
+            speech.append(r)
+            if r.get("evaluated") and r["similarity"] < SPEECH_MIN_SIMILARITY:
+                av_score = min(av_score, 50.0)
+                l1.append(f"{kind}语音与剧本不符（相似度 {r['similarity']:.2f}）：识别为「{r['heard'][:40]}」")
+        audio_detail = {"speech": speech, "lip_sync": "Not Evaluated"}
     elif glitches["has_audio"]:
-        # Ambient-only native audio clip: check volume sanity
         mv = glitches.get("mean_volume_db")
         av_score = 85.0 if (mv is None or mv > -55.0) else 72.0
         audio_detail = {"evaluated": True, "mode": "ffmpeg_volume_check", "mean_volume_db": mv, "lip_sync": "N/A"}
         not_evaluated = []
     else:
-        av_score = None
         not_evaluated.append("audio_visual_consistency")
+    if shot.get("video_has_voice") and glitches["has_audio"] and (glitches.get("mean_volume_db") or 0) < -60:
+        l1.append("口型驱动镜头的音轨几乎无声")
+    if (glitches.get("max_volume_db") is not None) and glitches["max_volume_db"] >= 0.0:
+        flag("clipping", f"音频峰值 {glitches['max_volume_db']} dB，可能削波")
 
-    # Lip-sync: only for shots whose own voice track drives the video (the task requires mouth motion)
+    # Lip-sync (L2): two omni models; gated before it may fail a shot on its own (spec §5.5)
     lip: dict[str, Any] = {"lip_sync": "N/A"}
     lip_failed = False
-    review_reasons: list[str] = []
     if dlg_text and shot.get("video_has_voice") and glitches["has_audio"] and check_audio:
         lip = evaluate_lipsync(pid, vpath, dlg_text)
         audio_detail = {**audio_detail, "lip_sync": lip["lip_sync"], "lip_sync_votes": lip.get("votes")}
         if lip["lip_sync"] == "Fail":
-            lip_failed = True
             av_score = min(av_score if av_score is not None else 100.0, 40.0)
-            issues.append("两位口型评委一致认为：说话时角色口型没有动或明显不同步")
+            if "lip_sync_fail" in autofail:
+                lip_failed = True
+            else:
+                flag("lip_sync_fail", "两位口型评委都认为说话时口型不动或明显不同步")
         elif lip["lip_sync"] == "Manual Review":
-            review_reasons.append("口型评委意见不一致，需人工确认口型同步")
+            flag("lip_sync", "口型评委意见不一致")
         if lip["lip_sync"] in ("Pass", "Fail", "Manual Review"):
             not_evaluated = [x for x in not_evaluated if x != "lip_sync"]
 
+    # [D] discrete state contradiction: two confirming models (spec §5.2)
     state_contradiction = bool(vlm_res.get("state_contradiction", False))
     confirm: dict | None = None
     if state_contradiction:
-        # Never hard-fail on one judge's reading of 4 frames: a second, independent look decides
         try:
             claim = str(vlm_res.get("contradiction_claim") or vlm_res.get("frame_progression") or "")
             confirm = confirm_state_contradiction(pid, shot, vpath, claim, frames_dir / "confirm",
@@ -969,18 +994,17 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
         except Exception as e:  # noqa: BLE001
             confirm = {"verdict": "unclear", "evidence": f"复核失败: {e}", "evaluated": False}
         if confirm["verdict"] == "not_state":
-            # the flag was used for an ordinary shortfall (expression, heading, distance): scores carry it
             state_contradiction = False
-            issues.append("第二评委认为所指问题不属于离散状态矛盾，按普通扣分处理")
+            issues.append("复核认为所指问题不属于离散状态矛盾，按普通扣分处理")
         elif confirm["verdict"] != "contradiction":
             state_contradiction = False
-            review_reasons.append("评委对首尾状态是否矛盾意见不一致（复核结论：%s）" % confirm["verdict"])
+            flag("state", f"状态是否矛盾意见不一致（复核结论：{confirm['verdict']}）：{claim[:80]}",
+                 confirm.get("problem_times"))
         if confirm.get("script_conflict"):
-            issues.append(f"剧本自身对结束状态的要求互相冲突：{confirm.get('conflict_note', '')}")
-    # Narration timing for state-change shots (spec §4.1.1): the line must not name the change
-    # before it happens on screen. Measured, then confirmed by a second look before it can hard-fail.
+            flag("script_conflict", f"剧本自身对状态的要求互相冲突：{confirm.get('conflict_note', '')}")
+
+    # Narration timing for state-change shots (spec §4.1.1 of V2.2; L1 when confirmed)
     timing_res: dict | None = None
-    timing_failed = False
     if pid and narr_text and shot.get("narr_audio") and check_audio:
         from . import timing
         if timing.state_word(narr_text):
@@ -992,33 +1016,25 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
                     msg = (f"旁白在 {timing_res['t_speech']:.2f}s 说出“{timing_res['word']}”，"
                            f"画面状态在 {timing_res['t_state']:.2f}s 才变化")
                     if tc.get("confirmed"):
-                        timing_failed = True
-                        issues.append(msg)
+                        l1.append(msg)
                     else:
-                        review_reasons.append(msg + f"（复核看到的状态：{tc.get('state_at_speech')}），需人工确认")
+                        flag("timing", msg + f"（复核看到的状态：{tc.get('state_at_speech')}）",
+                             [timing_res["t_speech"], timing_res["t_state"]])
             except BudgetExceededError:
                 raise
             except Exception as e:  # noqa: BLE001
                 timing_res = {"applicable": True, "evaluated": False, "reason": f"时序检查失败: {e}"}
-    # A measurement beats a reading of a few frames: if the light-source brightness shows the change
-    # happened and held to the end, a judge's "end state not reached" goes to a person instead.
     if (state_contradiction and confirm and confirm.get("scope") == "end" and timing_res
             and timing_res.get("t_state") is not None and timing_res.get("kind") == "off"):
         state_contradiction = False
-        review_reasons.append(f"评委认为末态未达成，但亮度测量显示光源在 {timing_res['t_state']:.2f}s 后已熄灭并保持到结尾，需人工确认")
+        flag("state", f"评委认为末态未达成，但亮度测量显示光源在 {timing_res['t_state']:.2f}s 后已熄灭并保持到结尾")
+
+    # Other model findings: flags only (unless gated in by calibration)
     severe_defect = bool(vlm_res.get("severe_defect", False))
-    hard_fail = state_contradiction or severe_defect or len(unexpected_blacks) >= 2 or lip_failed or timing_failed
-    hard_reasons = []
-    if lip_failed:
-        hard_reasons.append("口型驱动镜头说话时口型不动或明显不同步（两位评委一致）")
-    if state_contradiction:
-        hard_reasons.append("画面首尾状态与旁白/剧本事件发生直接矛盾（state_contradiction，经第二评委复核确认）")
-    if severe_defect:
-        hard_reasons.append("存在严重视觉崩坏或穿帮（severe_defect）")
-    if timing_failed:
-        hard_reasons.append("旁白说出状态变化早于画面（时序矛盾，经第二评委复核确认）")
-    if len(unexpected_blacks) >= 2:
-        hard_reasons.append("视频存在多段异常黑屏故障")
+    if severe_defect and "severe_defect" not in autofail:
+        flag("severe_defect", "画面评委认为存在严重崩坏或穿帮：" + "；".join(issues[:2]))
+    if vlm_res.get("has_text"):
+        flag("text", f"画面中出现文字/水印/Logo：{vlm_res.get('text_note') or ''}")
 
     dims = {
         "visual_quality": vlm_res.get("visual_quality", 75),
@@ -1028,21 +1044,34 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
         "temporal_consistency": temp_score,
         "audio_visual_consistency": av_score,
     }
+    hard_fail = bool(l1) or state_contradiction or lip_failed or (severe_defect and "severe_defect" in autofail)
     scored = compute_weighted_score(dims, hard_fail=hard_fail, threshold=threshold)
-    sampled_rel = [store.rel(pid, fp) if pid else str(fp) for fp in frames]
-
+    if not hard_fail and scored["total_score"] < threshold:
+        flag("score", f"模型综合评分 {scored['total_score']} 低于 {threshold:.0f}")
+    hard_reasons = list(l1)
+    if state_contradiction:
+        hard_reasons.append("画面状态与剧本/旁白直接矛盾（两个复核模型一致确认）")
+    if lip_failed:
+        hard_reasons.append("口型驱动镜头说话时口型不动或明显不同步（两位评委一致）")
+    if severe_defect and "severe_defect" in autofail:
+        hard_reasons.append("严重画面崩坏（已通过校准门槛的自动判定）")
+    passed = not hard_fail and not flags
+    sampled_rel = [_rel(pid, fp) for fp in frames]
     return {
         **scored,
+        "passed": passed,
         "stage": "video",
         "score": max(1, min(10, round(scored["total_score"] / 10))),
-        "state_contradiction": state_contradiction,
         "qa_version": QA_VERSION,
+        "l1_failures": l1,
+        "flags": flags,
+        "state_contradiction": state_contradiction,
         "state_confirmation": confirm,
         "narration_timing": timing_res,
         "script_conflict": bool(confirm and confirm.get("script_conflict")),
         "lip_sync": lip.get("lip_sync"),
-        "needs_review": bool(review_reasons),
-        "review_reasons": review_reasons,
+        "needs_review": bool(flags) and not hard_fail,
+        "review_reasons": [f["message"] for f in flags],
         "severe_defect": severe_defect,
         "hard_fail_reasons": hard_reasons,
         "file_check": {"passed": True, **file_info},
@@ -1200,11 +1229,12 @@ def pick_best_attempt(attempts: list[dict], project_dir: Path | None = None) -> 
         valid = current
 
     def rank_key(item: dict) -> tuple:
+        # spec §5.4: L1 passed > no model flags > human verdict > model score
         q = item.get("qa") or {}
-        not_hard = 0 if q.get("hard_fail", False) else 1
-        passed = 1 if q.get("passed", False) else 0
-        clean = 0 if q.get("needs_review") else 1
+        l1_ok = 0 if (q.get("l1_failures") or q.get("hard_fail", False)) else 1
+        clean = 0 if (q.get("flags") or q.get("needs_review")) else 1
+        human = {"approved": 2, None: 1, "": 1, "rejected": 0}.get(item.get("human"), 1)
         score = float(q.get("total_score", 0.0))
-        return (not_hard, passed, clean, score, -int(item.get("attempt", 0)))
+        return (l1_ok, clean, human, score, -int(item.get("attempt", 0)))
 
     return max(valid, key=rank_key)

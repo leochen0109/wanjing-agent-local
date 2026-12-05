@@ -100,8 +100,10 @@ class DashScopeError(RuntimeError):
 
 
 class DashScope:
-    def __init__(self, s: dict | None = None, audit_hook: Callable[[dict], None] | None = None):
+    def __init__(self, s: dict | None = None, audit_hook: Callable[[dict], None] | None = None,
+                 task_hook: Callable[..., None] | None = None):
         self.s = s or settings.load()
+        self.task_hook = task_hook      # task_hook(event, task_id=, kind=, model=, out=) for restart recovery
         self.key = self.s.get("dashscope_api_key") or ""
         if not self.key:
             raise DashScopeError("未配置 DashScope API Key", category="Authentication Error")
@@ -126,6 +128,37 @@ class DashScope:
             })
         except Exception:
             pass
+
+    def _task(self, event: str, **kw) -> None:
+        if self.task_hook:
+            try:
+                self.task_hook(event, **kw)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _image_url(o: dict) -> str | None:
+        for ch in o.get("choices") or []:
+            for c in (ch.get("message") or {}).get("content") or []:
+                if c.get("image"):
+                    return c["image"]
+        return (o.get("results") or [{}])[0].get("url")
+
+    @staticmethod
+    def _video_url(o: dict) -> str | None:
+        url = o.get("video_url")
+        if not url and isinstance(o.get("results"), dict):
+            url = o["results"].get("video_url")
+        return url
+
+    def fetch_result(self, task_id: str, kind: str, out: str | Path, model: str = "") -> Path:
+        """Finish a task submitted earlier (possibly by a process that has since restarted)."""
+        o = self._wait(task_id, timeout=1200, interval=3, model=model)
+        url = self._image_url(o) if kind == "image" else self._video_url(o)
+        if not url:
+            raise DashScopeError(f"结果为空: {str(o)[:200]}", category="Response Parsing Error", task_id=task_id, model=model)
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        return self.download(url, out)
 
     # ------------------------------------------------------------------ utils
     def _headers(self, async_: bool = True, extra: dict | None = None) -> dict:
@@ -299,19 +332,13 @@ class DashScope:
             if seed:
                 payload["parameters"]["seed"] = seed
             tid = self._create("/api/v1/services/aigc/image-generation/generation", payload)
+            self._task("submitted", task_id=tid, kind="image", model=model, out=out)
             o = self._wait(tid, timeout=600, interval=3, cancelled=cancelled, model=model)
-            url = None
-            for ch in o.get("choices") or []:
-                for c in (ch.get("message") or {}).get("content") or []:
-                    if c.get("image"):
-                        url = c["image"]
-                        break
-                if url:
-                    break
-            url = url or ((o.get("results") or [{}])[0].get("url"))
+            url = self._image_url(o)
             if not url:
                 raise DashScopeError(f"图片结果为空: {str(o)[:300]}", category="Response Parsing Error", task_id=tid, model=model)
             res_path = self.download(url, out)
+            self._task("done", task_id=tid, kind="image", model=model, out=out)
             self._audit("image", model, task_id=tid, http_status=200, elapsed_s=time.time() - t0, final_status="succeeded")
             return res_path
         except DashScopeError as e:
@@ -403,13 +430,13 @@ class DashScope:
                 if audio:
                     payload["input"]["audio_url"] = up(audio)
             tid = self._create(endpoint, payload, headers)
+            self._task("submitted", task_id=tid, kind="video", model=model, out=out)
             o = self._wait(tid, timeout=1200, interval=8, cancelled=cancelled, model=model)
-            url = o.get("video_url")
-            if not url and isinstance(o.get("results"), dict):
-                url = o["results"].get("video_url")
+            url = self._video_url(o)
             if not url:
                 raise DashScopeError(f"视频结果为空: {str(o)[:300]}", category="Response Parsing Error", task_id=tid, model=model)
             res_path = self.download(url, out)
+            self._task("done", task_id=tid, kind="video", model=model, out=out)
             self._audit("video", model, task_id=tid, http_status=200, elapsed_s=time.time() - t0, final_status="succeeded")
             return res_path
         except DashScopeError as e:
@@ -487,6 +514,48 @@ class DashScope:
         self._audit("tts", model_used, http_status=200, error_category="Response Parsing Error",
                     error_reason="TTS 结果为空", elapsed_s=time.time() - t0, final_status="failed")
         raise DashScopeError(f"TTS 结果为空: {r.text[:300]}", category="Response Parsing Error", model=model_used)
+
+
+    # ------------------------------------------------------------------ music (spec §7.1)
+    def music(self, text_prompt: str, out: str | Path, model: str | None = None) -> Path:
+        """Instrumental music from qwen-audio-3.1-tts-next. Synchronous: an async header makes it 403.
+
+        Probed on this key (2026-12-05): 200 OK, 15 s of MP3 in about 21 s, duration follows the prompt."""
+        model = model or self.s.get("music_model", "qwen-audio-3.1-tts-next")
+        t0 = time.time()
+        payload = {"model": model, "input": {"text_prompt": text_prompt},
+                   "parameters": {"format": "mp3", "sample_rate": 24000}}
+        try:
+            r = requests.post(f"{self.base}/api/v1/services/audio/tts/SpeechSynthesizer",
+                              headers=self._headers(False), json=payload, timeout=300)
+        except requests.RequestException as e:
+            cat = classify_error(exc=e)
+            self._audit("music", model, error_category=cat, error_reason=str(e), elapsed_s=time.time() - t0, final_status="failed")
+            raise DashScopeError(f"配乐请求异常: {e}", category=cat, model=model) from e
+        if r.status_code != 200:
+            code, msg = "", r.text[:300]
+            try:
+                jb = r.json()
+                code, msg = jb.get("code") or "", jb.get("message") or msg
+            except Exception:
+                pass
+            cat = classify_error(status_code=r.status_code, api_code=code, message=msg)
+            self._audit("music", model, http_status=r.status_code, error_category=cat, error_reason=msg,
+                        elapsed_s=time.time() - t0, final_status="failed")
+            raise DashScopeError(f"配乐生成失败: {msg}", category=cat, status_code=r.status_code, api_code=code, model=model)
+        audio = ((r.json().get("output") or {}).get("audio") or {})
+        if audio.get("url"):
+            p = self.download(audio["url"], out)
+        elif audio.get("data"):
+            p = Path(out)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(base64.b64decode(audio["data"]))
+        else:
+            self._audit("music", model, http_status=200, error_category="Response Parsing Error",
+                        error_reason="配乐结果为空", elapsed_s=time.time() - t0, final_status="failed")
+            raise DashScopeError(f"配乐结果为空: {r.text[:200]}", category="Response Parsing Error", model=model)
+        self._audit("music", model, http_status=200, elapsed_s=time.time() - t0, final_status="succeeded")
+        return p
 
 
 # Qwen3-TTS voices (subset of the official list, as catalogued in lumenx/src/audio/tts.py)

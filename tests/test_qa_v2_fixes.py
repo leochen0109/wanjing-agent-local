@@ -5,17 +5,20 @@ from app import media, pipeline, qa, store
 
 
 def _clip(tmp_path, name="v.mp4"):
-    img = media.placeholder_image(tmp_path / "f.jpg", "T", "body", (640, 360))
-    return media.animatic(img, tmp_path / name, 3.0, (640, 360), "push")
+    out = tmp_path / name
+    media.run(["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=3", "-pix_fmt", "yuv420p", out])
+    return out
 
 
 def test_status_mapping():
-    assert qa.v2_status_for({"passed": True}) == "QA Passed"
-    assert qa.v2_status_for({"passed": True, "needs_review": True}) == "Manual Review"
-    assert qa.v2_status_for({"passed": False, "hard_fail": True, "total_score": 90}) == "Failed"
-    assert qa.v2_status_for({"passed": False, "hard_fail": False, "total_score": 70}) == "Manual Review"
-    assert qa.v2_status_for({"passed": False, "hard_fail": False, "total_score": 50}) == "Failed"
-    assert qa.v2_status_for({"passed": False, "hard_fail": True}, budget_stopped=True) == "Manual Review"
+    assert qa.v2_status_for({"passed": True, "flags": []}) == qa.PASSED
+    assert qa.v2_status_for({"passed": False, "needs_review": True, "flags": [{"check": "score"}]}) == qa.NEEDS_REVIEW
+    assert qa.v2_status_for({"passed": False, "hard_fail": True, "total_score": 90}) == qa.FAILED
+    assert qa.v2_status_for({"passed": False, "hard_fail": True}, budget_stopped=True) == qa.NEEDS_REVIEW
+    assert qa.v2_status_for({"passed": True}, budget_stopped=True) == qa.NEEDS_REVIEW
+    assert qa.v2_status_for({"total_score": 70}) == qa.NEEDS_REVIEW          # pre-flag results fall back to the score
+    assert qa.v2_status_for({"total_score": 50}) == qa.FAILED
+    assert qa.normalize_status("Manual Review") == qa.NEEDS_REVIEW and qa.normalize_status("QA Passed (Human)") == qa.APPROVED
 
 
 FIRST = {"visual_quality": 90, "prompt_adherence": 88, "semantic_consistency": 30, "character_consistency": None,
@@ -39,7 +42,7 @@ def test_second_judge_confirms_contradiction(monkeypatch, tmp_path):
     r = qa.evaluate_shot_video(None, {}, shot, _clip(tmp_path), check_audio=False)
     assert len(calls) == 3          # first judge + two confirming models (V2.2)
     assert r["hard_fail"] is True and r["state_contradiction"] is True
-    assert qa.v2_status_for(r) == "Failed"
+    assert qa.v2_status_for(r) == qa.FAILED
 
 
 def test_second_judge_disagrees_goes_to_manual_review(monkeypatch, tmp_path):
@@ -47,14 +50,14 @@ def test_second_judge_disagrees_goes_to_manual_review(monkeypatch, tmp_path):
     shot = {"id": "S08", "action": "光柱扫过渔船", "narration": "", "duration": 3}
     r = qa.evaluate_shot_video(None, {}, shot, _clip(tmp_path), check_audio=False)
     assert r["hard_fail"] is False and r["state_contradiction"] is False and r["needs_review"] is True
-    assert qa.v2_status_for(r) == "Manual Review"
+    assert qa.v2_status_for(r) == qa.NEEDS_REVIEW
 
 
 def test_script_conflict_is_reported(monkeypatch, tmp_path):
     _patch_judges(monkeypatch, {"verdict": "contradiction", "script_conflict": True, "conflict_note": "黑暗 vs 闪电"})
     r = qa.evaluate_shot_video(None, {}, {"id": "S01", "action": "熄灭后纯粹黑暗，一道闪电劈开夜空", "duration": 3},
                                _clip(tmp_path), check_audio=False)
-    assert r["script_conflict"] is True and any("互相冲突" in i for i in r["issues"])
+    assert r["script_conflict"] is True and any(f["check"] == "script_conflict" for f in r["flags"])
 
 
 def test_lipsync_needs_two_agreeing_judges(monkeypatch, tmp_path):

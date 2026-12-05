@@ -48,7 +48,7 @@ DEFAULTS: dict = {
     "llm_model": "qwen3.7-plus",
     "llm_fallback_models": ["qwen3.6-plus", "qwen-plus"],
     "vl_model": "qwen3-vl-plus",
-    "vl_fallback_models": ["qwen-vl-max"],
+    "vl_fallback_models": ["qwen3.6-plus"],   # qwen-vl-max / qwen3-vl-max are not available on this key (404)
 
     # ---- generation models ----
     "image_model": "wan2.7-image-pro",     # t2i + i2i (up to 9 reference images)
@@ -67,9 +67,11 @@ DEFAULTS: dict = {
     "qa_threshold": 80,          # 0..100 pass mark for V2 QA engine
     "max_retries": 3,            # max total generation attempts per shot asset (configurable)
     "budget_limit_cny": 500.0,   # per-project CNY budget circuit breaker
-    "run_cap_cny": 60.0,
-    # V2.2: a claimed state contradiction is checked by two independent models; both must confirm it
-    "state_confirm_models": ["qwen3-vl-plus", "qwen3.6-plus"],         # V2.2: cap for one QA / repair run, on top of the project cap
+    "run_cap_cny": 60.0,         # cap for one QA / repair run, on top of the project cap
+    # a claimed state contradiction is checked by two independent models; both must confirm it
+    "state_confirm_models": ["qwen3-vl-plus", "qwen3.6-plus"],
+    # model checks allowed to fail a shot on their own; only add one after calibration (spec §5.5)
+    "qa_autofail_checks": [],
     "asr_model": "qwen-audio-3.1-asr-flash",  # V2.2: word timestamps for the narration timing check
     "omni_model": "qwen3.5-omni-plus",
     "omni_fallback_models": ["qwen3.8-omni-flash", "qwen3-omni-flash"],
@@ -79,10 +81,22 @@ DEFAULTS: dict = {
     "burn_subtitles": True,
     "render_height": 1080,       # final film short side: 720 or 1080
     "render_crf": 18,            # x264 quality for the final film (lower = better)
-    "auto_bgm": True,            # synthesize an ambient score when no BGM was uploaded
+    "auto_bgm": True,            # add a score when no BGM was uploaded
+    "bgm_source": "ai",          # ai (qwen-audio-3.1-tts-next, falls back to procedural) | ambient | none
+    "music_model": "qwen-audio-3.1-tts-next",
+    "duck_db": 10.0,             # music drop while someone speaks (spec §7.2)
+    "target_lufs": -16.0,
+    "target_true_peak": -1.0,
+    "cover_budget_cny": 10.0,    # homepage cover candidates (spec §3)
+    # shot type -> video model, set only after a blind comparison (spec §11); lip-sync shots stay on wan2.7-i2v
+    "video_model_routes": {},
 }
 
 SECRET_KEYS = ("dashscope_api_key", "llm_api_key")
+# probed on the project key (2026-12-05): these names return 404 / 403
+KNOWN_UNAVAILABLE = {"qwen-vl-max", "qwen3-vl-max", "qwen-vl-max-latest", "fun-music-v1", "fun-music-preview"}
+MODEL_KEYS = ("llm_model", "vl_model", "image_model", "video_model", "r2v_model", "tts_model", "omni_model",
+              "asr_model", "music_model")
 DEMO = False   # set by `python run.py --demo`
 _lock = threading.Lock()
 
@@ -162,3 +176,17 @@ def media_mode(s: dict | None = None) -> str:
     if m == "auto":
         return "real" if s.get("dashscope_api_key") else "mock"
     return m
+
+
+def model_warnings(s: dict | None = None) -> list[str]:
+    """Configured model names that are known not to work on this key (spec §10.3)."""
+    s = s or load()
+    out = []
+    for k in MODEL_KEYS:
+        if s.get(k) in KNOWN_UNAVAILABLE:
+            out.append(f"{k} = {s[k]} 在当前 Key 上不可用")
+    for k in ("llm_fallback_models", "vl_fallback_models", "omni_fallback_models", "state_confirm_models"):
+        for m in s.get(k) or []:
+            if m in KNOWN_UNAVAILABLE:
+                out.append(f"{k} 中的 {m} 在当前 Key 上不可用")
+    return out

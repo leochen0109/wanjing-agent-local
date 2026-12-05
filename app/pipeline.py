@@ -4,6 +4,7 @@ items are skipped unless force=True."""
 from __future__ import annotations
 
 import math
+import threading
 import shutil
 import time
 import traceback
@@ -11,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable
 
-from . import media, qa, settings, store
+from . import media, qa, runs, settings, store
 from .agents import crew
 from .agents import skills as sk
 from .providers.dashscope import DashScope, DashScopeError, VOICES
@@ -40,11 +41,19 @@ class Media:
         self.pid = pid
         self.s = settings.load()
         self.mode = settings.media_mode(self.s)
-        self._pending_cost = 0.0
-        self.ds = DashScope(self.s, audit_hook=self._on_audit) if self.mode == "real" else None
+        self._tl = threading.local()     # per-thread: workers share one Media, each call has its own cost/key
+        self.ds = DashScope(self.s, audit_hook=self._on_audit, task_hook=self._on_task) if self.mode == "real" else None
+
+    def _on_task(self, event: str, *, task_id: str, kind: str, model: str, out) -> None:
+        # spec §10.1: remember remote tasks until their result is on disk
+        if event == "submitted":
+            runs.task_submitted(self.pid, task_id=task_id, kind=kind, model=model, out=Path(out),
+                                key=getattr(self._tl, "key", ""), est_cost=getattr(self._tl, "cost", 0.0))
+        elif event == "done":
+            runs.task_finished(self.pid, task_id)
 
     def _on_audit(self, rec: dict) -> None:
-        cost = self._pending_cost if rec.get("final_status") == "succeeded" else 0.0
+        cost = getattr(self._tl, "cost", 0.0) if rec.get("final_status") == "succeeded" else 0.0
         qa.record_cost_and_call(self.pid, cost, rec)
 
     def cancelled(self) -> bool:
@@ -53,32 +62,52 @@ class Media:
     def image(self, prompt: str, out: Path, size: str, refs: list[Path] | None = None, negative: str = "",
               title: str = "", mock_text: str = "") -> Path:
         if self.ds:
+            self._tl.key = runs.request_key(kind="image", model=self.s.get("image_model"), prompt=prompt,
+                                                 size=size, refs=list(refs or []), negative=negative)
+            reused = runs.take_recovered(self.pid, self._tl.key)
+            if reused:
+                return reused
             est = qa.estimate_cost_cny("image")
             qa.check_budget(self.pid, est, self.s)
-            self._pending_cost = est
+            self._tl.cost = est
             return self.ds.image(prompt, out, size=size, refs=refs, negative=negative, cancelled=self.cancelled)
         w, h = (int(x) for x in size.split("*"))
         scale = 1280 / max(w, h)
         return media.placeholder_image(out, title or "画面", mock_text or prompt[:160],
                                        (int(w * scale) // 2 * 2, int(h * scale) // 2 * 2), refs=refs)
 
+    def music(self, prompt: str, out: Path) -> Path:
+        if not self.ds:
+            raise RuntimeError("模拟模式不调用配乐模型")
+        est = qa.UNIT_COST_CNY.get("music", 0.1)
+        qa.check_budget(self.pid, est, self.s)
+        self._tl.cost = est
+        return self.ds.music(prompt, out)
+
     def tts(self, text: str, out: Path, voice: str) -> Path:
         if self.ds:
             est = qa.estimate_cost_cny("tts")
             qa.check_budget(self.pid, est, self.s)
-            self._pending_cost = est
+            self._tl.cost = est
             return self.ds.tts(text, out, voice=voice)
         return media.silent_wav(out, max(1.2, len(text) * 0.23))
 
     def video(self, prompt: str, out: Path, *, mode: str, image: Path | None, last_image: Path | None = None,
               refs: list[Path], audio: Path | None, duration: int, aspect: str, negative: str,
-              movement: str, model: str | None = None) -> tuple[Path, bool]:
+              movement: str, model: str | None = None, shot: dict | None = None) -> tuple[Path, bool]:
         """Returns (path, is_real_model_output)."""
+        if model is None and shot is not None:
+            model = route_model(shot, mode=mode, audio=audio, last_image=last_image, s=self.s)
         if self.ds and mode != "animatic":
+            self._tl.key = runs.request_key(kind="video", mode=mode, model=model or "", prompt=prompt, image=image,
+                                                 last_image=last_image, audio=audio, duration=duration, aspect=aspect)
+            reused = runs.take_recovered(self.pid, self._tl.key)
+            if reused:
+                return reused, True
             res = (self.s.get("video_resolution") or "720P").upper()
             est = qa.estimate_cost_cny("video", duration_s=duration, resolution=res, mode=mode)
             qa.check_budget(self.pid, est, self.s)
-            self._pending_cost = est
+            self._tl.cost = est
             try:
                 p = self.ds.video(
                     prompt, out, mode=mode, image=image, last_image=last_image, refs=refs, audio=audio,
@@ -90,7 +119,7 @@ class Media:
                 if last_image is not None and mode == "i2v":
                     est_kf = qa.estimate_cost_cny("video", duration_s=duration, resolution=res, mode="kf2v")
                     qa.check_budget(self.pid, est_kf, self.s)
-                    self._pending_cost = est_kf
+                    self._tl.cost = est_kf
                     p = self.ds.video(
                         prompt, out, mode="kf2v", image=image, last_image=last_image, refs=refs, audio=None,
                         duration=duration, ratio=aspect, negative=negative, cancelled=self.cancelled,
@@ -100,6 +129,32 @@ class Media:
         if image is None:
             raise RuntimeError("没有首帧图，无法做动态分镜")
         return media.animatic(image, out, duration, media.frame_size(aspect), movement), False
+
+
+# ====================================================================== model routing (spec §11)
+WIDE_SIZES = ("大远景", "远景", "全景")
+CLOSE_SIZES = ("特写", "大特写", "近景")
+
+
+def shot_type(shot: dict) -> str:
+    """portrait | state_change | scenic | other: the shot classes used in the Wan 3.0 comparison."""
+    if qa.shot_has_state_transition(shot):
+        return "state_change"
+    if shot.get("shot_size") in WIDE_SIZES and not shot.get("characters"):
+        return "scenic"
+    if shot.get("shot_size") in CLOSE_SIZES and shot.get("characters"):
+        return "portrait"
+    return "other"
+
+
+def route_model(shot: dict, *, mode: str, audio=None, last_image=None, s: dict | None = None) -> str | None:
+    """Model for a shot from settings.video_model_routes; None keeps the default. Lip-sync shots
+    (driving audio) and first+last-frame shots always keep the default model."""
+    s = s or settings.load()
+    routes = s.get("video_model_routes") or {}
+    if not routes or mode != "i2v" or audio is not None or last_image is not None:
+        return None
+    return routes.get(shot_type(shot)) or None
 
 
 # ====================================================================== helpers
@@ -399,7 +454,7 @@ def render_keyframes(pid: str, ids: list[str] | None = None, force: bool = False
                 rel_out = store.rel(pid, out)
                 qa_res = None
                 if review and m.mode == "real":
-                    _set_shot(pid, shot["id"], v2_status="QA Running")
+                    _set_shot(pid, shot["id"], v2_status=qa.CHECKING)
                     shot_eval_view = {**shot_now, "image_prompt": cur_img_prompt}
                     qa_res = qa.evaluate_keyframe(pid, pp, shot_eval_view, out, refs, ref_names, threshold=threshold)
 
@@ -432,7 +487,7 @@ def render_keyframes(pid: str, ids: list[str] | None = None, force: bool = False
             if not attempts:
                 with store.edit(pid) as px:
                     sx = next(x for x in px["shots"] if x["id"] == shot["id"])
-                    sx["v2_status"] = "Manual Review"
+                    sx["v2_status"] = qa.NEEDS_REVIEW
                     _status(sx, "keyframe", "failed", str(be))
                 raise
         except Exception as e:  # noqa: BLE001
@@ -455,16 +510,16 @@ def render_keyframes(pid: str, ids: list[str] | None = None, force: bool = False
                         s["qa"] = best_qa
                         s["qa_keyframe"] = best_qa
                         if best_qa.get("passed"):
-                            s["v2_status"] = "QA Passed"
+                            s["v2_status"] = qa.PASSED
                             _status(s, "keyframe", "done")
                         elif budget_stopped or (not best_qa.get("hard_fail") and best_qa.get("total_score", 0) >= 65):
-                            s["v2_status"] = "Manual Review"
+                            s["v2_status"] = qa.NEEDS_REVIEW
                             _status(s, "keyframe", "done", "首帧未达80分阈值，需人工复核")
                         else:
                             s["v2_status"] = "Failed"
                             _status(s, "keyframe", "failed", "；".join(best_qa.get("issues", [])[:2]) or "首帧QA未通过")
                     else:
-                        s["v2_status"] = "QA Passed" if m.mode != "real" else "Completed"
+                        s["v2_status"] = qa.PASSED
                         _status(s, "keyframe", "done")
                     if s.get("video"):
                         _status(s, "video", "stale")
@@ -619,10 +674,10 @@ def render_videos(pid: str, ids: list[str] | None = None, force: bool = False, p
                 fallback_err = ""
                 if m.mode == "real":
                     path, real = m.video(prompt, out, mode=mode, image=kf, last_image=end_kf, refs=refs, audio=audio,
-                                         duration=dur, aspect=aspect, negative=base_neg, movement=shot_now.get("movement", ""))
+                                         duration=dur, aspect=aspect, negative=base_neg, movement=shot_now.get("movement", ""), shot=shot_now)
                 else:
                     path, real = m.video(prompt, out, mode=mode, image=kf, refs=refs, audio=audio, duration=dur,
-                                         aspect=aspect, negative=base_neg, movement=shot_now.get("movement", ""))
+                                         aspect=aspect, negative=base_neg, movement=shot_now.get("movement", ""), shot=shot_now)
                 with store.edit(pid) as px:
                     for s in px["shots"]:
                         if s["id"] == shot["id"]:
@@ -682,14 +737,14 @@ def render_videos(pid: str, ids: list[str] | None = None, force: bool = False, p
                     path, real = m.video(
                         prompt, out, mode=mode, image=cur_kf, last_image=cur_end_kf, refs=refs,
                         audio=audio, duration=dur, aspect=aspect, negative=cur_neg, movement=shot_now.get("movement", ""),
-                    )
+                        shot=shot_now)
                 except DashScopeError as e_aud:
                     if audio is not None and e_aud.category == "Invalid Parameters":
                         has_voice = False
                         path, real = m.video(
                             prompt, out, mode=mode, image=cur_kf, last_image=cur_end_kf, refs=refs,
                             audio=None, duration=dur, aspect=aspect, negative=cur_neg, movement=shot_now.get("movement", ""),
-                        )
+                            shot=shot_now)
                     else:
                         raise
             except qa.BudgetExceededError as be:
@@ -707,7 +762,7 @@ def render_videos(pid: str, ids: list[str] | None = None, force: bool = False, p
             rel_kf = store.rel(pid, cur_kf) if cur_kf and cur_kf.exists() else shot_now.get("keyframe", "")
             rel_end_kf = store.rel(pid, cur_end_kf) if cur_end_kf and cur_end_kf.exists() else ""
 
-            _set_shot(pid, shot["id"], v2_status="QA Running")
+            _set_shot(pid, shot["id"], v2_status=qa.CHECKING)
             try:
                 eval_shot_view = {
                     **shot_now,
@@ -725,7 +780,8 @@ def render_videos(pid: str, ids: list[str] | None = None, force: bool = False, p
                 "attempt": len(attempts) + 1,
                 "source": "V2",
                 "ts": time.time(),
-                "model": m.s.get("video_model", "wan2.7-i2v"),
+                "model": (route_model(shot_now, mode=mode, audio=audio if has_voice else None, last_image=cur_end_kf, s=m.s)
+                          or m.s.get("video_model", "wan2.7-i2v")),
                 "mode": "i2v_flf" if cur_end_kf else mode,
                 "keyframe": rel_kf,
                 "end_keyframe": rel_end_kf,
@@ -776,7 +832,7 @@ def render_videos(pid: str, ids: list[str] | None = None, force: bool = False, p
         if not best:
             with store.edit(pid) as px:
                 sx = next(x for x in px["shots"] if x["id"] == shot["id"])
-                sx["v2_status"] = "Manual Review" if budget_stopped else "Failed"
+                sx["v2_status"] = qa.NEEDS_REVIEW if budget_stopped else "Failed"
                 _status(sx, "video", "failed", last_err or "视频生成失败")
             raise RuntimeError(last_err or f"{shot['id']} 视频生成失败")
 
@@ -798,14 +854,14 @@ def render_videos(pid: str, ids: list[str] | None = None, force: bool = False, p
             sx["qa_video"] = best_qa
             sx["qa"] = best_qa
             sx["v2_status"] = qa.v2_status_for(best_qa, budget_stopped=budget_stopped)
-            if sx["v2_status"] == "QA Passed":
+            if sx["v2_status"] == qa.PASSED:
                 _status(sx, "video", "done")
-            elif sx["v2_status"] == "Manual Review":
+            elif sx["v2_status"] == qa.NEEDS_REVIEW:
                 _status(sx, "video", "done", last_err or "；".join(best_qa.get("review_reasons") or [])
                         or f"QA得分 {best_qa.get('total_score')}/100 未过阈值，转人工审核")
             else:
                 sx["v2_status"] = "Failed"
-                _status(sx, "video", "failed", "；".join(best_qa.get("issues", [])[:2]) or "QA未通过（硬性失败或低分）")
+                _status(sx, "video", "failed", "；".join((best_qa.get("hard_fail_reasons") or best_qa.get("issues", []))[:2]) or "QA未通过")
             px["output"] = {**px.get("output", {}), "stale": True}
 
     errs = _parallel(pid, todo, one, m.s.get("video_workers", 2), progress, "镜头视频")
@@ -824,7 +880,10 @@ def review_all_shots(pid: str, ids: list[str] | None = None, *, check_audio: boo
     def one(shot):
         _check(pid)
         sid = shot["id"]
-        _set_shot(pid, sid, v2_status="QA Running")
+        if _human_locked(shot):          # a person already decided on this video: keep it
+            runs.mark_done(pid, f"review:{sid}")
+            return
+        _set_shot(pid, sid, v2_status=qa.CHECKING)
         pp = store.get(pid)
         s_now = next(x for x in pp["shots"] if x["id"] == sid)
         anchors = shot_anchors(pp, s_now)
@@ -874,11 +933,12 @@ def review_all_shots(pid: str, ids: list[str] | None = None, *, check_audio: boo
                     sx["attempts_video"] = atts
                 if not _human_locked(sx):
                     sx["v2_status"] = qa.v2_status_for(vid_qa)
+        runs.mark_done(pid, f"review:{sid}")
 
     errs = _parallel(pid, targets, one, 3, progress, "全量分镜质检")
     p_after = store.get(pid)
-    passed = [s["id"] for s in p_after["shots"] if s.get("v2_status") == "QA Passed"]
-    failed = [s["id"] for s in p_after["shots"] if s.get("v2_status") in ("Failed", "Manual Review")]
+    passed = [s["id"] for s in p_after["shots"] if s.get("v2_status") == qa.PASSED]
+    failed = [s["id"] for s in p_after["shots"] if s.get("v2_status") in (qa.FAILED, qa.NEEDS_REVIEW)]
     return {"checked": len(targets), "passed": passed, "needs_fix": failed, "errors": errs}
 
 
@@ -1024,9 +1084,9 @@ def remediate_shot(pid: str, sid: str, *, num_candidates: int = 1, max_retries: 
             vpath, real = m.video(
                 full_vid_p, vid_out, mode=vmode, image=cur_kf, last_image=cur_end_kf, refs=refs,
                 audio=audio, duration=dur, aspect=aspect, negative=cur_neg, movement=shot_now.get("movement", ""),
-            )
+                shot=shot_now)
 
-            _set_shot(pid, sid, v2_status="QA Running")
+            _set_shot(pid, sid, v2_status=qa.CHECKING)
             eval_view = {**shot_now, "image_prompt": cur_img_p, "video_prompt": cur_vid_p, "video_has_voice": bool(real and has_voice)}
             qa_res = qa.evaluate_shot_video(pid, pp, eval_view, vpath, refs, ref_names, threshold=threshold)
 
@@ -1034,7 +1094,8 @@ def remediate_shot(pid: str, sid: str, *, num_candidates: int = 1, max_retries: 
                 "attempt": len(attempts) + 1,
                 "source": f"V2-cand-{run_idx}",
                 "ts": time.time(),
-                "model": "wan2.2-kf2v-flash" if vmode == "kf2v" else m.s.get("video_model", "wan2.7-i2v"),
+                "model": "wan2.2-kf2v-flash" if vmode == "kf2v" else (route_model(shot_now, mode=vmode, audio=audio, last_image=cur_end_kf, s=m.s)
+                                                                  or m.s.get("video_model", "wan2.7-i2v")),
                 "mode": "kf2v" if vmode == "kf2v" else ("i2v_flf" if cur_end_kf else "i2v"),
                 "excluded_refs": plan.get("exclude_refs") or [],
                 "action": shot_now.get("action", ""),
@@ -1138,15 +1199,16 @@ def _continue_retries(pid: str, sid: str, attempts: list[dict], remaining: int) 
                 cur_vid_p + f" 镜头运动：{shot_now.get('movement', '固定')}。",
                 vid_out, mode=vmode, image=cur_kf, last_image=cur_end_kf, refs=refs,
                 audio=audio, duration=dur, aspect=aspect, negative=cur_neg, movement=shot_now.get("movement", ""),
-            )
-            _set_shot(pid, sid, v2_status="QA Running")
+                shot=shot_now)
+            _set_shot(pid, sid, v2_status=qa.CHECKING)
             eval_view = {**shot_now, "image_prompt": cur_img_p, "video_prompt": cur_vid_p, "video_has_voice": bool(real and has_voice)}
             qa_res = qa.evaluate_shot_video(pid, pp, eval_view, vpath, refs, ref_names, threshold=threshold)
             rec = {
                 "attempt": len(attempts) + 1,
                 "source": f"V2-retry-{step_idx+1}",
                 "ts": time.time(),
-                "model": "wan2.2-kf2v-flash" if vmode == "kf2v" else m.s.get("video_model", "wan2.7-i2v"),
+                "model": "wan2.2-kf2v-flash" if vmode == "kf2v" else (route_model(shot_now, mode=vmode, audio=audio, last_image=cur_end_kf, s=m.s)
+                                                                  or m.s.get("video_model", "wan2.7-i2v")),
                 "mode": "kf2v" if vmode == "kf2v" else ("i2v_flf" if cur_end_kf else "i2v"),
                 "excluded_refs": plan.get("exclude_refs") or [],
                 "action": shot_now.get("action", ""),
@@ -1251,14 +1313,14 @@ def _finalize_shot_selection(pid: str, sid: str, attempts: list[dict], budget_st
         sx["qa_video"] = bqa
         sx["qa"] = bqa
         sx["v2_status"] = qa.v2_status_for(bqa, budget_stopped=budget_stopped)
-        if sx["v2_status"] == "QA Passed":
+        if sx["v2_status"] == qa.PASSED:
             _status(sx, "video", "done")
-        elif sx["v2_status"] == "Manual Review":
+        elif sx["v2_status"] == qa.NEEDS_REVIEW:
             _status(sx, "video", "done", "；".join(bqa.get("review_reasons") or [])
                     or f"最高分 {bqa.get('total_score')}/100 未过阈值，需人工复核")
         else:
             sx["v2_status"] = "Failed"
-            _status(sx, "video", "failed", "；".join(bqa.get("issues", [])[:2]) or "QA未通过")
+            _status(sx, "video", "failed", "；".join((bqa.get("hard_fail_reasons") or bqa.get("issues", []))[:2]) or "QA未通过")
         px["output"] = {**px.get("output", {}), "stale": True}
     return {
         "shot_id": sid,
@@ -1307,15 +1369,41 @@ def fix_narration_timing(pid: str, sid: str) -> dict:
 def _human_locked(shot: dict) -> bool:
     """A human decision stands while the shot still uses the video that was decided on."""
     hr = shot.get("human_review") or {}
-    return bool(hr) and hr.get("video") == shot.get("video") and shot.get("v2_status") in (qa.HUMAN_PASSED, "Failed", qa.SCRIPT_REVISION)
+    return bool(hr) and hr.get("video") == shot.get("video") and shot.get("v2_status") in qa.HUMAN_STATUSES
+
+
+def _apply_attempt(pid: str, sx: dict, chosen: dict) -> None:
+    """Make a candidate the shot's current video (keyframe, prompts, QA follow it)."""
+    if not (store.project_dir(pid) / chosen["path"]).exists():
+        raise ValueError(f"候选 {chosen.get('attempt')} 的视频文件不存在")
+    sx["video"] = chosen["path"]
+    for k in ("keyframe", "image_prompt", "video_prompt"):
+        if chosen.get(k):
+            sx[k] = chosen[k]
+    if chosen.get("end_keyframe"):
+        sx["end_keyframe"] = chosen["end_keyframe"]
+    else:
+        sx.pop("end_keyframe", None)
+    sx["video_real"] = bool(chosen.get("video_real", True))
+    sx["video_has_voice"] = bool(chosen.get("video_has_voice", False))
+    sx["selected_source"] = chosen.get("source", "")
+    if chosen.get("qa"):
+        sx["qa_video"] = chosen["qa"]
+        sx["qa"] = chosen["qa"]
+
+
+def _find_attempt(sx: dict, attempt) -> dict | None:
+    return next((a for a in sx.get("attempts_video") or [] if int(a.get("attempt", -1)) == int(attempt)), None)
 
 
 def human_review(pid: str, sid: str, decision: str, *, attempt: int | None = None, reason: str = "",
                  reviewer: str = "", fix_request: str = "") -> dict:
-    """Record a human verdict on a shot. AI scores are kept as they were.
+    """Record a human verdict on a shot (spec §5.3). AI scores are kept as they were.
 
-    decision: "pass" (optionally choosing which candidate to use), "fail" (optionally with a repair
-    request for the next generation) or "script_issue" (the script itself must change)."""
+    decision: "pass" -> Approved (optionally choosing which candidate to use), "fail" -> Rejected
+    (optionally with a repair request for the next generation), "script_issue" -> Script Issue.
+    Every verdict is also written to the calibration set (spec §5.5)."""
+    from . import calibration
     if decision not in ("pass", "fail", "script_issue"):
         raise ValueError("decision 必须是 pass / fail / script_issue")
     if not (reason or "").strip():
@@ -1327,30 +1415,18 @@ def human_review(pid: str, sid: str, decision: str, *, attempt: int | None = Non
         before = sx.get("v2_status", "")
         chosen = None
         if decision == "pass" and attempt is not None:
-            chosen = next((a for a in sx.get("attempts_video") or [] if int(a.get("attempt", -1)) == int(attempt)), None)
+            chosen = _find_attempt(sx, attempt)
             if chosen is None:
                 raise ValueError(f"候选 {attempt} 不存在")
-            if not (store.project_dir(pid) / chosen["path"]).exists():
-                raise ValueError(f"候选 {attempt} 的视频文件不存在")
-            sx["video"] = chosen["path"]
-            for k in ("keyframe", "image_prompt", "video_prompt"):
-                if chosen.get(k):
-                    sx[k] = chosen[k]
-            if chosen.get("end_keyframe"):
-                sx["end_keyframe"] = chosen["end_keyframe"]
-            else:
-                sx.pop("end_keyframe", None)
-            sx["video_real"] = bool(chosen.get("video_real", True))
-            sx["video_has_voice"] = bool(chosen.get("video_has_voice", False))
-            sx["selected_source"] = chosen.get("source", "")
-            if chosen.get("qa"):
-                sx["qa_video"] = chosen["qa"]
-                sx["qa"] = chosen["qa"]
+            _apply_attempt(pid, sx, chosen)
             px["output"] = {**px.get("output", {}), "stale": True}
-        after = {"pass": qa.HUMAN_PASSED, "fail": "Failed", "script_issue": qa.SCRIPT_REVISION}[decision]
+        cur = chosen or next((a for a in sx.get("attempts_video") or [] if a.get("path") == sx.get("video")), None)
+        if cur is not None and decision in ("pass", "fail"):
+            cur["human"] = "approved" if decision == "pass" else "rejected"
+        after = {"pass": qa.APPROVED, "fail": qa.REJECTED, "script_issue": qa.SCRIPT_ISSUE}[decision]
         rec = {"ts": time.time(), "reviewer": (reviewer or "").strip() or "reviewer", "decision": decision,
                "reason": reason.strip(), "status_before": before, "status_after": after, "video": sx.get("video", ""),
-               "attempt": (chosen or {}).get("attempt", attempt),
+               "attempt": (cur or {}).get("attempt", attempt),
                "ai_score": (sx.get("qa_video") or {}).get("total_score")}
         if fix_request.strip():
             rec["fix_request"] = fix_request.strip()
@@ -1358,7 +1434,49 @@ def human_review(pid: str, sid: str, decision: str, *, attempt: int | None = Non
         sx.setdefault("review_log", []).append(rec)
         sx["human_review"] = rec
         sx["v2_status"] = after
+        q = (cur or {}).get("qa") or sx.get("qa_video") or {}
+    calibration.add_label(pid=pid, sid=sid, attempt=rec["attempt"], video=rec["video"],
+                          human={"pass": "ok", "fail": "bad", "script_issue": "script"}[decision],
+                          source="review", qa=q, reason=rec["reason"], reviewer=rec["reviewer"])
+    return rec
+
+
+def use_candidate(pid: str, sid: str, attempt: int, reviewer: str = "") -> dict:
+    """Switch the shot to another candidate (spec §8.2). Leaves an audit record; the status follows
+    that candidate's own QA result unless a person already decided on it."""
+    with store.edit(pid) as px:
+        sx = next((x for x in px["shots"] if x["id"] == sid), None)
+        if sx is None:
+            raise KeyError(sid)
+        chosen = _find_attempt(sx, attempt)
+        if chosen is None:
+            raise ValueError(f"候选 {attempt} 不存在")
+        before = sx.get("v2_status", "")
+        _apply_attempt(pid, sx, chosen)
+        h = chosen.get("human")
+        sx["v2_status"] = qa.APPROVED if h == "approved" else qa.REJECTED if h == "rejected" else qa.v2_status_for(chosen.get("qa"))
+        rec = {"ts": time.time(), "reviewer": (reviewer or "").strip() or "reviewer", "decision": "select",
+               "reason": "切换当前使用的候选", "status_before": before, "status_after": sx["v2_status"],
+               "video": sx["video"], "attempt": chosen.get("attempt")}
+        sx.setdefault("review_log", []).append(rec)
+        sx.pop("human_review", None)
+        px["output"] = {**px.get("output", {}), "stale": True}
         return rec
+
+
+def migrate_statuses(pid: str) -> int:
+    """Rename V2.0-V2.2 status names to the spec §5.3 names; QA records are not touched."""
+    n = 0
+    with store.edit(pid) as px:
+        for sx in px.get("shots", []):
+            st = sx.get("v2_status")
+            new = qa.normalize_status(st)
+            if st == "Failed" and (sx.get("human_review") or {}).get("decision") == "fail":
+                new = qa.REJECTED
+            if new != st:
+                sx["v2_status"] = new
+                n += 1
+    return n
 
 
 def review_queue(pid: str) -> dict:
@@ -1367,32 +1485,125 @@ def review_queue(pid: str) -> dict:
     items = []
     for s in p["shots"]:
         q = s.get("qa_video") or {}
-        if s.get("v2_status") not in ("Manual Review", qa.SCRIPT_REVISION) and not s.get("review_log"):
+        st = qa.normalize_status(s.get("v2_status"))
+        if st not in (qa.NEEDS_REVIEW, qa.SCRIPT_ISSUE, qa.REJECTED) and not s.get("review_log"):
             continue
         reasons = list(q.get("review_reasons") or [])
-        if not reasons and s.get("v2_status") == "Manual Review":
+        if not reasons and st == qa.NEEDS_REVIEW:
             sc = q.get("total_score")
-            reasons.append(f"最高分 {sc}/100，介于 65 与阈值之间" if sc is not None else "预算停止或无法判断")
+            reasons.append(f"模型评分 {sc}/100" if sc is not None else "预算停止或无法判断")
         items.append({
-            "id": s["id"], "status": s.get("v2_status"), "reasons": reasons, "video": s.get("video", ""),
+            "id": s["id"], "status": st, "reasons": reasons, "video": s.get("video", ""),
             "narration": s.get("narration", ""), "dialogue": s.get("dialogue", ""), "action": s.get("action", ""),
-            "qa": {k: q.get(k) for k in ("total_score", "passed", "hard_fail", "hard_fail_reasons", "issues", "qa_version",
-                                         "state_confirmation", "lip_sync", "narration_timing", "sampled_frames",
-                                         "frame_progression", "audio_check")},
+            "qa": {k: q.get(k) for k in ("total_score", "passed", "hard_fail", "hard_fail_reasons", "l1_failures", "flags",
+                                         "issues", "qa_version", "state_confirmation", "lip_sync", "narration_timing",
+                                         "sampled_frames", "frame_progression", "audio_check")},
             "candidates": [{"attempt": a.get("attempt"), "source": a.get("source"), "path": a.get("path"),
                             "mode": a.get("mode"), "score": (a.get("qa") or {}).get("total_score"),
-                            "hard_fail": (a.get("qa") or {}).get("hard_fail"),
+                            "hard_fail": (a.get("qa") or {}).get("hard_fail"), "human": a.get("human"),
                             "qa_version": (a.get("qa") or {}).get("qa_version"),
                             "in_use": a.get("path") == s.get("video")} for a in s.get("attempts_video") or []],
             "review_log": s.get("review_log") or [],
         })
-    sts = [s.get("v2_status") for s in p["shots"]]
-    return {"items": items, "counts": {"ai_passed": sts.count("QA Passed"), "human_passed": sts.count(qa.HUMAN_PASSED),
-                                       "manual_review": sts.count("Manual Review"), "failed": sts.count("Failed"),
-                                       "script_revision": sts.count(qa.SCRIPT_REVISION), "total": len(sts)}}
+    sts = [qa.normalize_status(s.get("v2_status")) for s in p["shots"]]
+    counts = {"passed": sts.count(qa.PASSED), "approved": sts.count(qa.APPROVED),
+              "needs_review": sts.count(qa.NEEDS_REVIEW), "failed": sts.count(qa.FAILED),
+              "rejected": sts.count(qa.REJECTED), "script_issue": sts.count(qa.SCRIPT_ISSUE), "total": len(sts)}
+    counts["accepted"] = counts["passed"] + counts["approved"]
+    return {"items": items, "counts": counts}
 
 
 # ====================================================================== 6. assemble
+MUSIC_SEGMENT_S = 60
+
+
+def music_prompt(p: dict, seconds: float) -> str:
+    sc = p.get("script") or {}
+    mood = "，".join(x for x in (sc.get("genre"), sc.get("tone")) if x) or "温暖、克制"
+    story = (sc.get("logline") or p.get("brief") or "")[:60]
+    return (f"[纯音乐，无人声，无旁白，无歌词，为一部短片配乐：{story}。整体情绪：{mood}。"
+            f"配器克制、旋律简单、留出对白空间，{int(round(seconds))}秒]")
+
+
+def _vocal_free(pid: str, path: Path) -> dict:
+    """Spec §7.1: generated music must not contain speech. ASR finding more than 2 characters = vocals."""
+    from . import timing
+    try:
+        r = timing.asr_words(pid, path)
+    except qa.BudgetExceededError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        return {"checked": False, "ok": None, "reason": str(e)[:120]}
+    if not r.get("ok"):
+        return {"checked": False, "ok": None, "reason": r.get("reason", "")}
+    heard = "".join(ch for ch in (r.get("text") or "") if ch.isalnum())
+    return {"checked": True, "ok": len(heard) <= 2, "heard": heard[:60], "model": r.get("model")}
+
+
+def ai_music(pid: str, seconds: float) -> dict:
+    """Generate (or reuse) the project's AI score. Returns {path, prompt, vocal_check} or raises."""
+    p = store.get(pid)
+    cached = p.get("ai_bgm") or {}
+    # reuse while it was made for a film at least this long (shorter music is looped by the mixer)
+    if cached.get("path") and store.abspath(pid, cached["path"]).exists() and float(cached.get("requested", 0)) >= seconds - 1:
+        return cached
+    m = Media(pid)
+    d = store.project_dir(pid) / "audio"
+    d.mkdir(exist_ok=True)
+    stamp = int(time.time() * 1000)
+    n = max(1, math.ceil(seconds / MUSIC_SEGMENT_S))
+    seg = seconds / n + (2.0 if n > 1 else 0.0)
+    prompt = music_prompt(p, seg)
+    parts, checks = [], []
+    for k in range(n):
+        for attempt in range(2):
+            pr = prompt if attempt == 0 else prompt.replace("[纯音乐", "[纯器乐演奏，绝对不要任何人声、朗读或念出文字")
+            out = d / f"bgm_{stamp}_{k}_{attempt}.mp3"
+            m.music(pr, out)
+            chk = _vocal_free(pid, out)
+            checks.append({"segment": k, "attempt": attempt, **chk})
+            if chk.get("ok") is not False:
+                parts.append(out)
+                break
+        else:
+            raise RuntimeError("AI 配乐两次都检出人声")
+    final = media.join_music(parts, d / f"bgm_{stamp}.wav")
+    rec = {"path": store.rel(pid, final), "prompt": prompt, "seconds": round(media.wav_duration(final), 2),
+           "requested": round(seconds, 2),
+           "segments": len(parts), "vocal_check": checks, "model": m.s.get("music_model", "qwen-audio-3.1-tts-next"),
+           "ts": time.time()}
+    with store.edit(pid) as px:
+        px["ai_bgm"] = rec
+    return rec
+
+
+def _choose_bgm(pid: str, seconds: float, d: Path, stamp: str) -> tuple[Path | None, str, str]:
+    """Spec §7.1 order: uploaded > AI music > procedural score. Returns (path, kind, note)."""
+    s0 = settings.load()
+    p = store.get(pid)
+    up = store.abspath(pid, p["bgm"]) if p.get("bgm") else None
+    if up and up.exists():
+        return up, "uploaded", ""
+    src = s0.get("bgm_source", "ai" if s0.get("auto_bgm", True) else "none")
+    if src == "none":
+        return None, "", ""
+    note = ""
+    if src == "ai":
+        if settings.media_mode(s0) != "real":
+            note = "模拟模式不调用配乐模型，已用程序合成配乐"
+        else:
+            try:
+                rec = ai_music(pid, seconds)
+                return store.abspath(pid, rec["path"]), "ai", ""
+            except qa.BudgetExceededError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                note = f"AI 配乐不可用，已降级为程序合成：{str(e)[:120]}"
+    tone = ((p.get("script") or {}).get("tone") or "") + ((p.get("script") or {}).get("genre") or "")
+    mood = "tense" if any(k in tone for k in ("悬疑", "紧张", "惊悚", "黑暗", "动作", "tense")) else "calm"
+    return media.ambient_score(d / f"score_{stamp}.wav", seconds, mood), f"ambient-{mood}", note
+
+
 def assemble(pid: str, subtitles: bool | None = None, progress: Progress = _noop) -> dict:
     s0 = settings.load()
     subtitles = s0.get("burn_subtitles", True) if subtitles is None else subtitles
@@ -1404,6 +1615,7 @@ def assemble(pid: str, subtitles: bool | None = None, progress: Progress = _noop
     d = store.project_dir(pid) / "render"
     d.mkdir(exist_ok=True)
     clips, durs, trans, srt_rel, t = [], [], [], [], 0.0
+    vwins: list[list[tuple[float, float]]] = []
     n = len(p["shots"])
     for i, shot in enumerate(p["shots"]):
         _check(pid)
@@ -1429,6 +1641,14 @@ def assemble(pid: str, subtitles: bool | None = None, progress: Progress = _noop
         if shot.get("video_has_voice") and shot.get("video_real"):
             dur = max(dur, media.probe(src)["duration"])
         native_vol = 1.0 if shot.get("video_has_voice") else (0.3 if voices else 0.8)
+        win = []
+        if dlg_len:
+            win.append((0.2, 0.2 + dlg_len))
+        if narr_len:
+            win.append((narr_delay, narr_delay + narr_len))
+        if shot.get("video_has_voice"):
+            win.append((0.2, 0.2 + float(shot.get("audio_len") or dur)))
+        vwins.append(win)
         # timed subtitles: dialogue first, then narration (matches the voice track order)
         subs, srt_items = [], []
         cursor = 0.2
@@ -1455,15 +1675,18 @@ def assemble(pid: str, subtitles: bool | None = None, progress: Progress = _noop
     progress(n, n, "合成成片")
     stamp = time.strftime("%H%M%S")
     final = d / f"final_{stamp}.mp4"
-    bgm = store.abspath(pid, p["bgm"]) if p.get("bgm") else None
-    bgm_kind = "uploaded" if bgm and bgm.exists() else ""
-    if not bgm_kind and s0.get("auto_bgm", True):
-        tone = ((p.get("script") or {}).get("tone") or "") + ((p.get("script") or {}).get("genre") or "")
-        mood = "tense" if any(k in tone for k in ("悬疑", "紧张", "惊悚", "黑暗", "动作", "tense")) else "calm"
-        bgm = media.ambient_score(d / f"score_{stamp}.wav", t + 3, mood)
-        bgm_kind = f"ambient-{mood}"
-    final, starts = media.concat_xfade(clips, durs, trans, final, bgm=bgm if bgm_kind else None,
-                                       bgm_volume=0.22 if bgm_kind == "uploaded" else 0.16, crf=crf)
+    bgm, bgm_kind, bgm_note = _choose_bgm(pid, t + 3, d, stamp)
+    raw = d / f"premix_{stamp}.mp4"
+    raw, starts = media.concat_xfade(clips, durs, trans, raw, bgm=bgm if bgm_kind else None,
+                                     bgm_volume=0.22 if bgm_kind == "uploaded" else (0.30 if bgm_kind == "ai" else 0.16),
+                                     crf=crf, voice_windows=vwins, duck_db=float(s0.get("duck_db", 10.0)))
+    try:               # spec §7.2: -16 LUFS, true peak <= -1 dBTP
+        media.loudnorm(raw, final, float(s0.get("target_lufs", -16.0)), float(s0.get("target_true_peak", -1.0)))
+        raw.unlink(missing_ok=True)
+    except Exception as e:  # noqa: BLE001
+        shutil.move(str(raw), str(final))
+        bgm_note = (bgm_note + "；" if bgm_note else "") + f"响度标准化失败：{str(e)[:120]}"
+    loud = media.loudness(final)
     srt = []
     for st0, items in zip(starts, srt_rel):
         for txt, st_, en_ in items:
@@ -1479,7 +1702,7 @@ def assemble(pid: str, subtitles: bool | None = None, progress: Progress = _noop
         media.extract_frame(final, cover, at=min(1.0, t / 3))
     except Exception:
         cover = None
-    for old in list(d.glob("final_*")) + list(d.glob("cover_*")) + list(d.glob("score_*")):
+    for old in list(d.glob("final_*")) + list(d.glob("cover_*")) + list(d.glob("score_*")) + list(d.glob("premix_*")):
         if old.stem.split("_")[-1] != stamp:
             try:
                 old.unlink()
@@ -1490,7 +1713,8 @@ def assemble(pid: str, subtitles: bool | None = None, progress: Progress = _noop
                         "cover": store.rel(pid, cover) if cover else "", "duration": round(t, 1),
                         "stale": False, "made_at": time.time(),
                         "real_shots": sum(1 for s in px["shots"] if s.get("video_real")), "shots": len(px["shots"]),
-                        "resolution": f"{size[0]}x{size[1]}", "bgm": bgm_kind,
+                        "resolution": f"{size[0]}x{size[1]}", "bgm": bgm_kind, "bgm_note": bgm_note,
+                        "loudness": loud,
                         "video_track": round(v_len, 2), "audio_track": round(a_len, 2),
                         "size_mb": round(final.stat().st_size / 1e6, 1)}
         return px["output"]

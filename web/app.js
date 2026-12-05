@@ -13,9 +13,7 @@ const ANGLES = ['平视','俯视','仰视','鸟瞰','过肩','主观视角','荷
 const MOVES = ['固定','缓慢推进','拉远','左摇','右摇','跟拍','环绕','升降','手持'];
 const TRANS = ['切','淡入','淡出','叠化'];
 const MODES = [['create','✦ 创作'],['video','▶ 视频'],['image','▣ 图片'],['music','♪ 音乐']];
-const COVERS = ['linear-gradient(135deg,#3b1d6e,#b03a8c)','linear-gradient(135deg,#0f3d56,#2bb3a3)','linear-gradient(135deg,#5b2a12,#e08a3c)',
-  'linear-gradient(135deg,#1d2b6e,#6a7bff)','linear-gradient(135deg,#4a1240,#ff6aa2)','linear-gradient(135deg,#123d2a,#7bd389)',
-  'linear-gradient(135deg,#2b2b2b,#8a8a8a)','linear-gradient(135deg,#3d1212,#ff5c5c)','linear-gradient(135deg,#1d3d6e,#f0c15c)'];
+// Homepage covers are static assets keyed by skill id (spec §3); a missing one shows a neutral fallback.
 
 async function api(method, url, body, isForm) {
   const opt = { method, headers: {} };
@@ -188,7 +186,9 @@ async function renderHome() {
     <div class="chips">${S.meta.skills.slice(0, 5).map(s => `<span class="pill" data-skill="${s.id}">/ ${esc(s.name)}</span>`).join('')}
       <span class="pill" id="moreSkills">更多技能 ›</span></div>
     <div class="tabs">${cats.map(c => `<button class="${c === S.homeCat ? 'on' : ''}" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}</div>
-    <div class="tgrid">${skills.map((s, i) => `<div class="tcard" data-tpl="${s.id}"><div class="cov" style="background:${COVERS[i % COVERS.length]}">${esc(s.name)}</div>
+    <div class="tgrid">${skills.map((s, i) => `<div class="tcard" data-tpl="${s.id}" data-skill-id="${s.id}"><div class="cov ${s.cover ? '' : 'nocover'}">
+        ${s.cover ? `<img src="${esc(s.cover)}" alt="${esc(s.name)}封面" ${i < 3 ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" onerror="this.parentNode.classList.add('nocover');this.remove()">` : ''}
+        <span class="cname">${esc(s.name)}</span></div>
       <div class="meta"><b>${esc(s.tagline)}</b><span>例：${esc(s.example)}</span></div></div>`).join('')}</div>
     <h3 class="sec">最近项目</h3><div class="pgrid" id="recent"></div>
   </div>`;
@@ -355,11 +355,12 @@ function renderChat() {
 }
 
 // ------------------------------------------------------------ panel
-const TABS = [['script', '剧本'], ['anchors', '主体'], ['storyboard', '故事板'], ['review', 'QA 审核'], ['film', '成片'], ['assets', '素材'], ['psettings', '项目设置']];
+const TABS = [['script', '剧本'], ['anchors', '主体'], ['storyboard', '故事板'], ['review', 'QA 审核'], ['ab', 'V1/V2 对比'], ['film', '成片'], ['assets', '素材'], ['psettings', '项目设置']];
+const hasSource = p => !!(p.source_project || p.v1_source_id);
 function renderTabs() {
   const p = S.proj;
-  const n = { anchors: p.anchors.length, storyboard: p.shots.length, review: p.shots.filter(x => x.v2_status === 'Manual Review').length };
-  $('#ptabs').innerHTML = TABS.map(([k, v]) => `<button data-tab="${k}" class="${S.tab === k ? 'on' : ''}">${v}${n[k] ? `<span class="n">${n[k]}</span>` : ''}</button>`).join('') +
+  const n = { anchors: p.anchors.length, storyboard: p.shots.length, review: p.shots.filter(x => x.v2_status === 'Needs Review').length };
+  $('#ptabs').innerHTML = TABS.filter(([k]) => k !== 'ab' || hasSource(p)).map(([k, v]) => `<button data-tab="${k}" class="${S.tab === k ? 'on' : ''}">${v}${n[k] ? `<span class="n">${n[k]}</span>` : ''}</button>`).join('') +
     `<div class="right">${p.running ? '<span class="tag run">Agent 工作中</span>' : ''}</div>`;
   $$('[data-tab]').forEach(b => b.onclick = () => { S.tab = b.dataset.tab; S.userTab = true; S.panelSig = ''; renderTabs(); renderPanel(); });
 }
@@ -370,12 +371,12 @@ function editing() {
 }
 function renderPanel(force) {
   const p = S.proj;
-  const sig = JSON.stringify([S.tab, p.cost, p.script, p.anchors, p.shots, p.output, p.settings, p.quick, p.bgm, p.running, S.scriptEdit, p.media_mode]);
+  const sig = JSON.stringify([S.tab, p.cost, p.runs, p.ab, p.script, p.anchors, p.shots, p.output, p.settings, p.quick, p.bgm, p.running, S.scriptEdit, p.media_mode]);
   if (!force && sig === S.panelSig) return;
   if (!force && editing()) return;
   S.panelSig = sig;
   const body = $('#pbody'); const st = body.scrollTop;
-  body.innerHTML = stagesHTML() + ({ script: scriptHTML, anchors: anchorsHTML, storyboard: boardHTML, film: filmHTML, review: reviewHTML, assets: assetsHTML, psettings: psettingsHTML }[S.tab] || scriptHTML)();
+  body.innerHTML = stagesHTML() + ({ script: scriptHTML, anchors: anchorsHTML, storyboard: boardHTML, film: filmHTML, review: reviewHTML, ab: abHTML, assets: assetsHTML, psettings: psettingsHTML }[S.tab] || scriptHTML)();
   body.scrollTop = st;
 }
 const disabled = () => S.proj.running ? 'disabled' : '';
@@ -497,15 +498,15 @@ function boardHTML() {
   if (!sh.length) return tb + `<div class="empty"><b>还没有分镜</b>导演 Agent 会把剧本拆成镜头：景别、角度、运镜、时长、台词。</div>`;
   const vert = p.settings.aspect === '9:16';
   const chars = p.anchors.filter(a => a.type === 'character'), scenes = p.anchors.filter(a => a.type === 'scene'), props = p.anchors.filter(a => a.type === 'prop');
-  return tb + `<div class="sgrid">${sh.map(s => {
+  return overviewHTML() + tb + `<div class="sgrid">${sh.map(s => {
     const st = s.status || {};
     const media = s.video ? `<video src="${F(s.video)}" ${s.keyframe ? `poster="${F(s.keyframe)}"` : ''} controls preload="none"></video>`
       : s.keyframe ? `<img src="${F(s.keyframe)}" data-zoom="${F(s.keyframe)}" style="cursor:zoom-in">`
       : `<div class="ph">${st.keyframe === 'running' ? '首帧生成中…' : '尚未生成画面'}</div>`;
     const busy = st.keyframe === 'running' ? '首帧生成中' : st.video === 'running' ? '视频生成中' : '';
     const chip = (a, field, on) => `<button class="achip ${on ? 'on' : ''}" data-chip="${field}" data-sid="${s.id}" data-name="${esc(a.name)}">${esc(a.name)}</button>`;
-    return `<div class="scard"><div class="media ${vert ? 'v' : ''}">${media}${busy ? `<div class="busy"><span class="st running"></span>${busy}…</div>` : ''}<span class="sid">${s.id}</span>
-        <span class="bad">${stTag(st, 'keyframe', s.errors)}${stTag(st, 'video', s.errors)}${s.video ? (s.video_real ? '<span class="tag ok">AI 视频</span>' : '<span class="tag">动态分镜</span>') : ''}</span></div>
+    return `<div class="scard" id="shot-${s.id}"><div class="media ${vert ? 'v' : ''}">${media}${busy ? `<div class="busy"><span class="st running"></span>${busy}…</div>` : ''}<span class="sid">${s.id}</span>
+        <span class="bad">${s.v2_status ? v2tag(s.v2_status) : ''}${stTag(st, 'keyframe', s.errors)}${stTag(st, 'video', s.errors)}${s.video ? (s.video_real ? '<span class="tag ok">AI 视频</span>' : '<span class="tag">动态分镜</span>') : ''}</span></div>
       <div class="bd">
         <div class="r">${sel(SHOT_SIZES, s.shot_size, `data-sf="shot_size" data-sid="${s.id}"`)}${sel(ANGLES, s.angle, `data-sf="angle" data-sid="${s.id}"`)}${sel(MOVES, s.movement, `data-sf="movement" data-sid="${s.id}"`)}
           <input type="number" min="2" max="15" value="${s.duration}" data-sf="duration" data-sid="${s.id}" title="时长(秒)">s</div>
@@ -520,7 +521,8 @@ function boardHTML() {
           <label>视频提示词</label><textarea data-sf="video_prompt" data-sid="${s.id}">${esc(s.video_prompt)}</textarea>
           <div class="r"><label>转场</label>${sel(TRANS, s.transition || '切', `data-sf="transition" data-sid="${s.id}"`)}</div></details>
         ${(s.history || []).length > 1 ? `<div class="hist">${s.history.map(h => `<img src="${F(h)}" class="${h === s.keyframe ? 'on' : ''}" data-shist="${esc(h)}" data-sid="${s.id}">`).join('')}</div>` : ''}
-        ${s.qa ? `<div class="qa">质检 ${s.qa.score}/10 ${esc((s.qa.issues || []).join('；'))}</div>` : ''}
+        ${s.qa ? `<div class="qa">质检 ${s.qa.total_score != null ? Math.round(s.qa.total_score) + '/100' : s.qa.score + '/10'} ${esc([...(s.qa.l1_failures || []), ...((s.qa.flags || []).map(f => f.message))].join('；') || (s.qa.issues || []).slice(0, 2).join('；'))}</div>` : ''}
+        ${candidatesHTML(s)}
         ${s.errors && Object.values(s.errors).length ? `<div class="err-t">${esc(Object.values(s.errors).join(' | '))}</div>` : ''}
       </div>
       <div class="ops"><button class="btn sm" data-act="render_keyframes" data-ids="${s.id}" data-force="1" ${disabled()}>${s.keyframe ? '重绘首帧' : '生成首帧'}</button>
@@ -533,14 +535,19 @@ function boardHTML() {
 
 
 // ---- V2.2 manual review (spec §9.3.1): every Manual Review shot gets a human decision
-const V2ST = { 'QA Passed': ['ok', 'AI 通过'], 'QA Passed (Human)': ['ok', '人工通过'], 'Manual Review': ['warn', '待人工审核'],
-  'Failed': ['err', '未通过'], 'Script Revision': ['warn', '剧本修订'], 'QA Running': ['run', '质检中'], 'Generating': ['run', '生成中'] };
-const v2tag = st => { const [c, t] = V2ST[st] || ['', st || '未质检']; return `<span class="tag ${c}">${esc(t)}</span>`; };
+// spec §5.3 statuses (old names are migrated on the server; mapped here too for safety)
+const V2ST = { 'Passed': ['ok', '通过'], 'Approved': ['ok', '人工通过'], 'Needs Review': ['warn', '待人工审核'],
+  'Failed': ['err', '未通过'], 'Rejected': ['err', '人工判失败'], 'Script Issue': ['warn', '剧本问题'], 'Checking': ['run', '质检中'],
+  'Generating': ['run', '生成中'], 'Pending': ['', '待处理'] };
+const OLDST = { 'QA Passed': 'Passed', 'Manual Review': 'Needs Review', 'QA Passed (Human)': 'Approved', 'Script Revision': 'Script Issue', 'QA Running': 'Checking' };
+const stOf = x => OLDST[x.v2_status] || x.v2_status;
+const v2tag = st => { const [c, t] = V2ST[OLDST[st] || st] || ['', st || '未质检']; return `<span class="tag ${c}">${esc(t)}</span>`; };
 const fmtS = v => v == null ? '—' : (+v).toFixed(2) + 's';
 function judgeHTML(q) {
   const out = [];
   const c = q.state_confirmation;
-  if (c) out.push(`<div class="jrow"><b>首尾状态 · 第二评委</b> 复核范围：${c.scope === 'persistent' ? '全程（' + (c.frame_times || []).length + ' 帧）' : '结尾 1.5 秒'} · 结论 <span class="tag ${c.verdict === 'contradiction' ? 'err' : c.verdict === 'consistent' ? 'ok' : 'warn'}">${esc(c.verdict)}</span>
+  if (c && (c.votes || []).length) out.push(`<div class="jrow"><b>状态复核 · 两个模型</b>${c.votes.map(v => `<p>${esc(v.model)}：${esc(v.verdict)} ${esc(v.evidence || '')}</p>`).join('')}</div>`);
+  if (c) out.push(`<div class="jrow"><b>首尾状态 · 复核结论</b> 复核范围：${c.scope === 'persistent' ? '全程（' + (c.frame_times || []).length + ' 帧）' : '结尾 1.5 秒'} · 结论 <span class="tag ${c.verdict === 'contradiction' ? 'err' : c.verdict === 'consistent' ? 'ok' : 'warn'}">${esc(c.verdict)}</span>
     ${c.problem_times && c.problem_times.length ? ` · 问题出现在 ${c.problem_times.map(fmtS).join('、')}` : ''}<p>${esc(c.evidence || '')}</p>
     ${(c.frames || []).length ? `<div class="hist">${c.frames.map((f, i) => `<img src="${F(f)}" data-zoom="${F(f)}" class="${(c.problem_frames || []).includes(i + 1) ? 'on' : ''}" title="${fmtS((c.frame_times || [])[i])}">`).join('')}</div>` : ''}</div>`);
   const lv = (q.audio_check || {}).lip_sync_votes;
@@ -553,20 +560,21 @@ function judgeHTML(q) {
 }
 function reviewHTML() {
   const p = S.proj; const sh = p.shots;
-  const cnt = st => sh.filter(x => x.v2_status === st).length;
+  const cnt = st => sh.filter(x => stOf(x) === st).length;
   const cost = p.cost || {};
   const head = `<div class="toolbar"><button class="btn" data-act="review_shots" ${disabled()}>按当前 QA 规则全量质检</button>
-    <span class="stat">AI 通过 ${cnt('QA Passed')} · 人工通过 ${cnt('QA Passed (Human)')} · 待人工审核 ${cnt('Manual Review')} · 未通过 ${cnt('Failed')} · 剧本修订 ${cnt('Script Revision')} / 共 ${sh.length} 镜</span>
+    <span class="stat">通过 ${cnt('Passed')} · 人工通过 ${cnt('Approved')} · 待人工审核 ${cnt('Needs Review')} · 未通过 ${cnt('Failed')} · 人工判失败 ${cnt('Rejected')} · 剧本问题 ${cnt('Script Issue')} / 共 ${sh.length} 镜</span>
     ${cost.spent_cny != null ? `<span class="stat">已用 ¥${(+cost.spent_cny).toFixed(2)} / 上限 ¥${(+cost.limit_cny || 0).toFixed(0)}</span>` : ''}</div>
     <div class="v2strip">${sh.map(x => `<span title="${esc((x.qa_video || {}).total_score ?? '')}">${x.id} ${v2tag(x.v2_status)}</span>`).join('')}</div>`;
-  const items = sh.filter(x => x.v2_status === 'Manual Review' || x.v2_status === 'Script Revision' || (x.review_log || []).length);
-  if (!items.length) return head + `<div class="empty"><b>没有需要人工审核的镜头</b>质检后评委意见不一致、无法判断、超预算或分数在 65–80 之间的镜头会出现在这里。</div>`;
+  const items = sh.filter(x => ['Needs Review', 'Script Issue', 'Failed', 'Rejected'].includes(stOf(x)) || (x.review_log || []).length);
+  if (!items.length) return head + `<div class="empty"><b>没有需要人工审核的镜头</b>自动检查有提示、评委意见不一致、超预算或未通过的镜头会出现在这里。</div>`;
   return head + items.map(x => {
     const q = x.qa_video || {};
     const atts = (x.attempts_video || []).filter(a => a.path);
     const sel = (S.revSel || {})[x.id] ?? (atts.find(a => a.path === x.video) || {}).attempt;
-    const reasons = (q.review_reasons || []).length ? q.review_reasons : [q.total_score != null ? `最高分 ${q.total_score}/100，未达阈值` : '预算停止或无法判断'];
-    const pending = x.v2_status === 'Manual Review' || x.v2_status === 'Script Revision';
+    const reasons = [...(q.l1_failures || []).map(r => '确定性检查未通过：' + r), ...(q.flags || []).map(f => f.message + ((f.times || []).length ? `（${f.times.map(fmtS).join('、')}）` : ''))];
+    if (!reasons.length) reasons.push(...((q.review_reasons || []).length ? q.review_reasons : [q.total_score != null ? `模型评分 ${q.total_score}/100` : '预算停止或无法判断']));
+    const pending = ['Needs Review', 'Script Issue', 'Failed'].includes(stOf(x));
     return `<div class="rcard"><div class="rh"><b>${x.id}</b> ${v2tag(x.v2_status)} <span class="stat">AI 评分 ${q.total_score ?? '—'}/100 · 规则版本 ${esc(q.qa_version || '旧版')}</span></div>
       ${pending ? `<div class="warnbox">${reasons.map(esc).join('<br>')}</div>` : ''}
       <div class="rbody"><div class="rcands">${atts.map(a => { const aq = a.qa || {}; return `<label class="rcand ${a.attempt === sel ? 'on' : ''}">
@@ -588,6 +596,54 @@ function reviewHTML() {
   }).join('');
 }
 
+// ---- project overview (spec §8.1): shot strip, counts, cost, current / interrupted runs
+const RUNST = { running: '进行中', done: '已完成', failed: '失败', cancelled: '已停止', interrupted: '已中断' };
+function overviewHTML() {
+  const p = S.proj; const sh = p.shots; const cost = p.cost || {};
+  if (!sh.length) return '';
+  const cnt = st => sh.filter(x => stOf(x) === st).length;
+  const rs = p.runs || [];
+  const cur = rs.find(r => r.status === 'running');
+  const intr = rs.filter(r => r.status === 'interrupted').slice(0, 2);
+  const runLine = r => `${esc(r.label)} · ${RUNST[r.status] || r.status}${r.progress ? ` · ${esc(r.progress.label)} ${r.progress.done}/${r.progress.total}` : ''} · 已用 ¥${(+r.cost_used || 0).toFixed(2)} · ${ago(r.started)}`;
+  return `<div class="ovw">
+    <div class="ovstrip">${sh.map(x => { const q = x.qa_video || {}; const [c] = V2ST[stOf(x)] || ['']; return `<a class="ovshot" href="#" data-x="goShot" data-sid="${x.id}" title="${esc(x.id)} ${esc((V2ST[stOf(x)] || [, ''])[1])}">
+      ${x.keyframe ? `<img src="${F(x.keyframe)}" loading="lazy">` : '<i></i>'}<span class="dot ${c}"></span><b>${x.id}</b><em>${q.total_score != null ? Math.round(q.total_score) : '—'}</em></a>`; }).join('')}</div>
+    <div class="ovsum"><span>通过 ${cnt('Passed') + cnt('Approved')}</span><span class="w">待审核 ${cnt('Needs Review')}</span><span class="e">未通过 ${cnt('Failed') + cnt('Rejected')}</span><span>剧本问题 ${cnt('Script Issue')}</span>
+      ${cost.spent_cny != null ? `<span>已花费 ¥${(+cost.spent_cny).toFixed(2)} / 上限 ¥${(+cost.limit_cny || 0).toFixed(0)}</span>` : ''}</div>
+    ${cur ? `<div class="ovrun"><span class="st running"></span>${runLine(cur)}<button class="btn sm ghost danger" data-x="stopRun">停止</button></div>` : ''}
+    ${intr.map(r => `<div class="ovrun warn">${runLine(r)}<button class="btn sm" data-x="resumeRun" data-rid="${r.id}" ${disabled()}>继续</button></div>`).join('')}
+  </div>`;
+}
+function candidatesHTML(s) {
+  const atts = (s.attempts_video || []).filter(a => a.path);
+  if (atts.length < 2) return '';
+  return `<details class="cands"><summary>候选 ${atts.length} 个</summary><div class="clist">${atts.map(a => { const q = a.qa || {}; const use = a.path === s.video; return `<div class="citem ${use ? 'on' : ''}">
+      <video src="${F(a.path)}" controls preload="none" ${a.keyframe ? `poster="${F(a.keyframe)}"` : ''}></video>
+      <span>#${a.attempt} ${esc(a.source || '')} · ${q.total_score != null ? Math.round(q.total_score) + ' 分' : '未评分'}${(q.l1_failures || []).length ? ' · 检查未通过' : (q.flags || []).length ? ' · 有提示' : ''}${a.human === 'approved' ? ' · 人工通过' : a.human === 'rejected' ? ' · 人工判失败' : ''}</span>
+      ${use ? '<span class="tag ok">当前使用</span>' : `<button class="btn sm" data-x="useCand" data-sid="${s.id}" data-att="${a.attempt}" ${disabled()}>设为当前</button>`}</div>`; }).join('')}</div></details>`;
+}
+
+// ---- blind V1 / V2 comparison (spec §8.3): sides are random per shot and never labelled
+function abHTML() {
+  setTimeout(loadAB, 0);
+  return `<div id="abBody"><div class="stat">加载对比…</div></div>`;
+}
+async function loadAB() {
+  const box = $('#abBody'); if (!box) return;
+  let d;
+  try { d = await api('GET', `/api/projects/${S.pid}/ab`); } catch (e) { box.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  const sm = d.summary;
+  box.innerHTML = `<div class="toolbar"><span class="stat">与来源项目 ${esc(d.source_project)} 逐镜盲选：左右顺序随机，不显示版本。已完成 ${sm.answered}/${sm.total}</span>
+      ${sm.complete ? `<span class="tag ${sm.target_met ? 'ok' : 'warn'}">V2 更好 ${sm.v2_better} · 差不多 ${sm.same} · V1 更好 ${sm.v1_better}</span>` : ''}</div>
+    ${d.items.map(it => `<div class="abrow"><div class="abh"><b>${it.sid}</b><span class="stat">${esc(it.narration || it.action || '')}</span>${it.choice ? `<span class="tag">已选：${{ left: '左更好', right: '右更好', same: '差不多' }[it.choice]}</span>` : ''}</div>
+      <div class="abpair"><video src="${esc(it.left)}" controls preload="metadata"></video><video src="${esc(it.right)}" controls preload="metadata"></video></div>
+      <div class="ops"><button class="btn sm ${it.choice === 'left' ? 'pri' : ''}" data-x="abPick" data-c="left" data-sid="${it.sid}">左更好</button>
+        <button class="btn sm ${it.choice === 'same' ? 'pri' : ''}" data-x="abPick" data-c="same" data-sid="${it.sid}">差不多</button>
+        <button class="btn sm ${it.choice === 'right' ? 'pri' : ''}" data-x="abPick" data-c="right" data-sid="${it.sid}">右更好</button>
+        <input data-abr="${it.sid}" placeholder="一句理由（可选）" value="${esc(it.reason || '')}" style="flex:1"></div></div>`).join('')}`;
+}
+
 // ---- film
 function filmHTML() {
   const p = S.proj; const o = p.output || {};
@@ -595,14 +651,15 @@ function filmHTML() {
   const real = p.shots.filter(s => s.video_real).length;
   return `<div class="film">
     ${o.video && o.stale ? `<div class="warnbox">分镜或素材有更新，当前成片不是最新版本，建议重新合成。</div>` : ''}
+    ${o.bgm_note ? `<div class="warnbox">${esc(o.bgm_note)}</div>` : ''}
     ${o.video ? `<video src="${F(o.video)}" controls ${o.cover ? `poster="${F(o.cover)}"` : ''}></video>
-      <div class="info"><span class="stat">时长 ${o.duration}s${o.resolution ? ' · ' + o.resolution : ''}${o.size_mb ? ' · ' + o.size_mb + ' MB' : ''}${o.bgm ? ' · 配乐：' + (o.bgm === 'uploaded' ? '已上传' : '自动合成') : ''}</span><span class="stat">${o.shots} 个镜头 · ${o.real_shots} 个为 AI 生成视频${o.real_shots < o.shots ? '，其余为动态分镜' : ''}</span>
+      <div class="info"><span class="stat">时长 ${o.duration}s${o.resolution ? ' · ' + o.resolution : ''}${o.size_mb ? ' · ' + o.size_mb + ' MB' : ''}${o.bgm ? ' · 配乐：' + ({ uploaded: '已上传', ai: 'AI 生成' }[o.bgm] || '程序合成') : ''}${o.loudness && o.loudness.lufs != null ? ` · 响度 ${o.loudness.lufs} LUFS` : ''}</span><span class="stat">${o.shots} 个镜头 · ${o.real_shots} 个为 AI 生成视频${o.real_shots < o.shots ? '，其余为动态分镜' : ''}</span>
       <a class="btn" href="${F(o.video)}" download="${esc(p.title)}.mp4">⬇ 下载 MP4</a><a class="btn" href="${F(o.srt)}" download="${esc(p.title)}.srt">⬇ 字幕 SRT</a></div>`
       : `<div class="empty"><b>还没有成片</b>${p.shots.length ? '分镜已就绪，点击下方「合成成片」即可（没有视频的镜头会自动用首帧做动态分镜）。' : '完成分镜后由剪辑 Agent 拼接、混音、加字幕。'}</div>`}
     <div class="toolbar" style="margin-top:14px">
       <button class="btn pri" data-act="assemble" ${disabled()} ${p.shots.length ? '' : 'hidden'}>${o.video ? '重新合成' : '合成成片'}</button>
       <label class="stat"><input type="checkbox" id="subs" ${S.meta.settings.burn_subtitles ? 'checked' : ''}> 烧录字幕</label>
-      <span class="stat">配乐：${p.bgm ? '已上传' : (S.meta.settings.auto_bgm !== false ? '自动合成环境配乐' : '无')}</span><button class="btn sm" data-x="bgm">上传配乐</button>${p.bgm ? `<button class="btn sm ghost danger" data-x="bgmDel">移除配乐</button>` : ''}
+      <span class="stat">配乐：${p.bgm ? '已上传' : ({ ai: 'AI 生成（失败时自动用程序合成）', ambient: '程序合成', none: '无' }[S.meta.settings.bgm_source || 'ai'])}</span><button class="btn sm" data-x="bgm">上传配乐</button>${p.bgm ? `<button class="btn sm ghost danger" data-x="bgmDel">移除配乐</button>` : ''}
       <span class="stat">${real}/${p.shots.length} 镜已有 AI 视频</span></div>
     ${quick.length ? `<h3 class="sec">图片 / 视频模式生成</h3><div class="qgrid">${quick.map(q => q.kind === 'image' ? `<img src="${F(q.path)}" data-zoom="${F(q.path)}" title="${esc(q.prompt)}">` : `<video src="${F(q.path)}" controls title="${esc(q.prompt)}"></video>`).join('')}</div>` : ''}
   </div>`;
@@ -673,6 +730,15 @@ function bindPanel() {
       if (x === 'delShot') { if (confirm(`删除镜头 ${t.dataset.sid}？`)) { await api('DELETE', `/api/projects/${pid}/shots/${t.dataset.sid}`); poll(); } return; }
       if (x === 'bgm') { const [f] = await pickFiles('audio/*', false); if (!f) return; const fd = new FormData(); fd.append('file', f); await api('POST', `/api/projects/${pid}/bgm`, fd, true); toast('配乐已设置，重新合成后生效'); return poll(); }
       if (x === 'bgmDel') { await api('DELETE', `/api/projects/${pid}/bgm`); return poll(); }
+      if (x === 'goShot') { e.preventDefault(); const el = document.getElementById('shot-' + t.dataset.sid); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
+      if (x === 'stopRun') { await api('POST', `/api/projects/${pid}/cancel`); return toast('正在停止当前运行'); }
+      if (x === 'resumeRun') { await api('POST', `/api/projects/${pid}/runs/${t.dataset.rid}/resume`); S.proj.running = true; toast('已继续，只处理未完成的部分'); return poll(); }
+      if (x === 'useCand') { await api('POST', `/api/projects/${pid}/shots/${t.dataset.sid}/use_candidate`, { attempt: +t.dataset.att, reviewer: S.reviewer || '' }); toast(`${t.dataset.sid} 已切换候选，成片需重新合成`); return poll(); }
+      if (x === 'abPick') {
+        const sid = t.dataset.sid; const reason = (($(`[data-abr="${sid}"]`) || {}).value || '').trim();
+        const r = await api('POST', `/api/projects/${pid}/ab/${sid}`, { choice: t.dataset.c, reason, reviewer: S.reviewer || '' });
+        S.ab = null; toast(r.summary.complete ? '全部镜头已对比，结果已导出' : `${sid} 已记录`); return renderPanel(true);
+      }
       if (x === 'hrev') {
         const sid = t.dataset.sid; const v = f => ($(`[data-rf="${f}"][data-sid="${sid}"]`) || {}).value || '';
         const r = $(`input[name="rc_${sid}"]:checked`);
@@ -693,6 +759,7 @@ function bindPanel() {
       return;
     }
     if (t.dataset.rf) { if (t.dataset.rf === 'reviewer') S.reviewer = t.value; return; }
+    if (t.dataset.abr !== undefined) return;
     try {
       if (t.dataset.sf) {
         let v = t.value; if (t.dataset.sf === 'duration') v = +v;
@@ -778,19 +845,30 @@ async function renderSettings() {
     ${row('dialogue_audio', '台词音频', '', 'text', [['tts_drive', 'TTS 配音驱动口型（推荐）'], ['overlay', 'TTS 后期叠加'], ['native', '视频模型原生生成台词']])}
     ${row('keyframe_review', '质检 Agent', '用视觉模型检查首帧与主体一致性，不合格自动重画一次（更贵更慢）', 'checkbox')}
     ${row('burn_subtitles', '烧录字幕', '', 'checkbox')}
-    ${row('auto_bgm', '自动配乐', '未上传配乐时，自动合成一段环境氛围配乐', 'checkbox')}
+    ${row('auto_bgm', '自动配乐', '未上传配乐时自动加配乐', 'checkbox')}
+    ${row('bgm_source', '配乐来源', '', 'text', [['ai', 'AI 生成（qwen-audio-3.1-tts-next，失败时用程序合成）'], ['ambient', '程序合成'], ['none', '不加配乐']])}
+    ${row('run_cap_cny', '单次运行上限（元）', '每次质检或修复运行最多花费', 'number')}
     ${row('render_height', '成片分辨率', '', 'text', [['1080', '1080p（高清）'], ['720', '720p（更快）']])}
     ${row('render_crf', '成片画质 CRF', '越小越清晰，建议 16-20', 'number')}
     ${row('image_workers', '图片并发数', '', 'number')}
     ${row('video_workers', '视频并发数', '注意账号的并发限额', 'number')}
     <div class="toolbar" style="margin-top:20px"><button class="btn pri" id="saveSet">保存</button><button class="btn" id="testSet">测试连接</button><span class="stat" id="testRes"></span></div>
+  </div>
+  <div class="form" id="v2tools">
+    <h3>首页封面</h3><div id="coverBox" class="stat">加载中…</div>
+    <h3>服务状态</h3><div id="svcBox" class="stat">加载中…</div>
+    <h3>模型对比（Wan 3.0 / Wan 2.7）</h3><div id="mcBox" class="stat">加载中…</div>
+    <h3>质检校准</h3><div id="calBox" class="stat">加载中…</div>
   </div></div>`;
+  loadCovers(); loadService(); loadModelCompare(); loadCalibration();
+  $('#v2tools').onclick = v2toolsClick;
   $('#saveSet').onclick = async () => {
     const patch = {};
     $$('[data-k]').forEach(i => {
       const k = i.dataset.k; let v = i.type === 'checkbox' ? i.checked : i.value;
       if (k.endsWith('_models')) v = v.split(',').map(x => x.trim()).filter(Boolean);
       if (i.type === 'number' || k === 'render_height') v = +v;
+      if (k === 'run_cap_cny') v = +v;
       patch[k] = v;
     });
     await api('POST', '/api/settings', patch); S.meta = await api('GET', '/api/meta'); renderFoot(); toast('已保存');
@@ -800,6 +878,72 @@ async function renderSettings() {
     const r = await api('POST', '/api/test_connection');
     $('#testRes').innerHTML = `大模型：${r.llm.ok ? `✅ ${esc(r.llm.model)}` : `❌ ${esc(r.llm.error)}`}<br>DashScope：${r.dashscope.ok ? '✅ 可用' : `⚠ ${esc(r.dashscope.error || r.dashscope.detail)}`}`;
   };
+}
+
+// ---- settings: V2 tools (covers, service, model comparison, calibration)
+async function loadCovers() {
+  const box = $('#coverBox'); if (!box) return;
+  const d = await api('GET', '/api/covers');
+  const j = d.job || {};
+  box.innerHTML = `<div class="toolbar"><button class="btn" data-v2="genAll" ${j.running ? 'disabled' : ''}>为没有封面的技能各生成 3 张候选</button>
+      <span>已花费 ¥${(+d.spent_cny || 0).toFixed(2)}${j.running ? ` · 生成中 ${j.done}/${j.total}（${esc(j.skill)}）` : ''}${j.error ? ` · ${esc(j.error)}` : ''}</span></div>
+    ${d.skills.map(k => `<div class="covrow"><div class="covh"><b>${esc(k.name)}</b> ${k.cover ? '<span class="tag ok">已选定</span>' : '<span class="tag warn">未选定</span>'}
+        ${k.selected ? `<span>${esc(k.selected.selected_by)} · ${new Date(k.selected.selected_at * 1000).toLocaleString()} · ${Math.round(k.selected.bytes / 1024)} KB</span>` : ''}
+        <button class="btn sm" data-v2="gen" data-skill="${k.id}" ${j.running ? 'disabled' : ''}>再生成 3 张</button></div>
+      <div class="covcands">${k.cover ? `<figure class="sel"><img src="${esc(k.cover)}"><figcaption>当前封面</figcaption></figure>` : ''}
+        ${k.candidates.slice(-6).map(c => `<figure class="${c.selected ? 'on' : ''}"><img src="${esc(c.url)}" loading="lazy" data-zoom="${esc(c.url)}">
+          <figcaption>${c.text_check && c.text_check.has_text ? `<span class="tag err">疑似有文字</span> ${esc(c.text_check.note || '')}` : c.text_check && c.text_check.checked ? '<span class="tag ok">未检出文字</span>' : '<span class="tag">未检查</span>'}
+          <button class="btn sm ${c.selected ? '' : 'pri'}" data-v2="pick" data-skill="${k.id}" data-file="${esc(c.file)}">${c.selected ? '已选' : '选这张'}</button></figcaption></figure>`).join('')}</div></div>`).join('')}`;
+  if (j.running) setTimeout(loadCovers, 4000);
+}
+async function loadService() {
+  const box = $('#svcBox'); if (!box) return;
+  const d = await api('GET', '/api/service');
+  const up = d.uptime_s; const h = Math.floor(up / 3600), m = Math.floor(up % 3600 / 60);
+  box.innerHTML = `<p>运行 ${h} 小时 ${m} 分 · 进程 ${d.pid} · 今日花费约 ¥${d.today_spend_cny} · ${d.media_mode === 'real' ? '真实模型' : '模拟模式'}</p>
+    <p>正在进行：${d.active.length ? d.active.map(a => esc((a.run && a.run.label) || a.project)).join('，') : '无'}</p>
+    ${(d.startup.model_warnings || []).map(w => `<p class="err-t">${esc(w)}</p>`).join('')}
+    ${(d.startup.interrupted_runs || []).length ? `<p>启动时发现 ${d.startup.interrupted_runs.length} 个中断的运行，可在对应项目的故事板继续。</p>` : ''}
+    <p>关闭浏览器标签页不会中断后台任务。</p>
+    <div class="toolbar"><button class="btn danger" data-v2="stop">停止服务</button><button class="btn" data-v2="stopAfter">等待当前运行结束后停止</button></div>`;
+}
+async function loadModelCompare() {
+  const box = $('#mcBox'); if (!box) return;
+  const d = await api('GET', '/api/model_compare');
+  const r = d.latest; const j = d.job;
+  const projs = await api('GET', '/api/projects');
+  box.innerHTML = `<div class="toolbar"><select id="mcProj">${projs.map(p => `<option value="${p.id}">${esc(p.title)} (${p.id})</option>`).join('')}</select>
+      <button class="btn" data-v2="mcRun" ${j.running ? 'disabled' : ''}>运行对比（3 类镜头 × 2 个模型，上限 ¥40）</button>
+      <span>${j.running ? `进行中 ${j.done}/${j.total}` : ''}${j.error ? ` · ${esc(j.error)}` : ''} · 当前路由：${Object.keys(d.routes).length ? esc(JSON.stringify(d.routes)) : '无（全部用默认模型）'}</span></div>
+    ${r ? `<p>最近一次：${esc(r.run_id)} · 已用约 ¥${r.spent_cny}${r.error ? ' · ' + esc(r.error) : ''}</p>
+      ${r.items.map(it => `<div class="abrow"><div class="abh"><b>${{ portrait: '人物特写', state_change: '状态变化', scenic: '大场景空镜' }[it.type] || it.type}</b> <span>${esc(it.shot)}</span></div>
+        <div class="abpair">${it.left ? `<video src="${esc(it.left)}" controls preload="metadata"></video>` : '<div class="ph">生成失败</div>'}${it.right ? `<video src="${esc(it.right)}" controls preload="metadata"></video>` : '<div class="ph">生成失败</div>'}</div>
+        <div class="ops">${['left', 'same', 'right'].map(c => `<button class="btn sm ${it.choice === c ? 'pri' : ''}" data-v2="mcPick" data-run="${r.run_id}" data-type="${it.type}" data-c="${c}">${{ left: '左更好', same: '差不多', right: '右更好' }[c]}</button>`).join('')}</div></div>`).join('')}
+      ${r.revealed ? `<p>揭晓：${r.revealed.map(x => `${x.type} 左=${esc(x.left_model)}`).join('；')}</p><button class="btn" data-v2="mcApply" data-run="${r.run_id}">按选择设置路由</button>` : ''}` : '<p>还没有对比结果。</p>'}`;
+  if (j.running) setTimeout(loadModelCompare, 8000);
+}
+async function loadCalibration() {
+  const box = $('#calBox'); if (!box) return;
+  const d = await api('GET', '/api/calibration');
+  const rows = Object.entries(d.by_check);
+  box.innerHTML = `<p>人工标注 ${d.labels} 条。某类模型检查在至少 ${d.gate.min_labels} 条上精确率 ≥ ${d.gate.min_precision} 才能单独判失败。</p>
+    ${rows.length ? `<table class="tbl"><tr><th>检查</th><th>提示数</th><th>精确率</th><th>召回率</th><th>可自动判失败</th></tr>${rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${v.flagged}</td><td>${v.precision ?? '—'}</td><td>${v.recall ?? '—'}</td><td>${v.may_autofail ? '是' : '否'}</td></tr>`).join('')}</table>` : ''}
+    ${Object.entries(d.state_models).map(([m, v]) => `<p>${esc(m)} 与人工一致率 ${v.agreement ?? '—'}（${v.n} 条）</p>`).join('')}`;
+}
+async function v2toolsClick(e) {
+  const t = e.target.closest('[data-v2],[data-zoom]'); if (!t) return;
+  try {
+    if (t.dataset.zoom) return lightbox(t.dataset.zoom);
+    const a = t.dataset.v2;
+    if (a === 'genAll') { const d = await api('GET', '/api/covers'); const ids = d.skills.filter(k => !k.cover).map(k => k.id); if (!ids.length) return toast('每个技能都已选定封面'); await api('POST', '/api/covers/generate', { skills: ids, n: 3 }); toast('开始生成封面候选'); return loadCovers(); }
+    if (a === 'gen') { await api('POST', '/api/covers/generate', { skills: [t.dataset.skill], n: 3 }); toast('开始生成'); return loadCovers(); }
+    if (a === 'pick') { const by = S.reviewer || prompt('挑选人', 'Leo') || ''; S.reviewer = by; await api('POST', '/api/covers/select', { skill: t.dataset.skill, file: t.dataset.file, reviewer: by }); S.meta = await api('GET', '/api/meta'); toast('封面已更新'); return loadCovers(); }
+    if (a === 'stop') { if (!confirm('确定停止本地服务？停止后需要重新运行 start 才能使用。')) return; await api('POST', '/api/service/stop', {}); return toast('服务即将停止'); }
+    if (a === 'stopAfter') { const r = await api('POST', '/api/service/stop', { when: 'after_runs' }); return toast(`将在 ${r.waiting_for} 个运行结束后停止`); }
+    if (a === 'mcRun') { await api('POST', '/api/model_compare/run', { project: $('#mcProj').value }); toast('对比已开始'); return loadModelCompare(); }
+    if (a === 'mcPick') { await api('POST', `/api/model_compare/${t.dataset.run}/choose`, { type: t.dataset.type, choice: t.dataset.c }); return loadModelCompare(); }
+    if (a === 'mcApply') { const r = await api('POST', `/api/model_compare/${t.dataset.run}/apply`); toast('路由：' + JSON.stringify(r.routes)); return loadModelCompare(); }
+  } catch (err) { toast(err.message); }
 }
 
 boot();

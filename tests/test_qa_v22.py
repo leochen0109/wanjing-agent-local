@@ -8,8 +8,10 @@ from app.main import app
 
 
 def _clip(tmp_path, name="v.mp4", dur=4.0):
-    img = media.placeholder_image(tmp_path / f"{name}.jpg", "T", "body", (640, 360))
-    return media.animatic(img, tmp_path / name, dur, (640, 360), "push")
+    """A moving test clip (a still image would correctly fail the L1 freeze check)."""
+    out = tmp_path / name
+    media.run(["-f", "lavfi", "-i", f"testsrc2=size=640x360:rate=24:duration={dur}", "-pix_fmt", "yuv420p", out])
+    return out
 
 
 # ------------------------------------------------------------------ R2: second judge sampling
@@ -112,7 +114,9 @@ def _timing_project(tmp_path, monkeypatch, t_state_box_dark_after=None):
         ]
     monkeypatch.setattr(timing, "locate_region", lambda *a, **k: {"box": [0.4, 0.0, 0.6, 0.3], "method": "vlm_region"})
     monkeypatch.setattr(timing, "asr_words", lambda *a, **k: {"ok": True, "model": "qwen-audio-3.1-asr-flash",
-                                                              "words": [{"text": "熄", "begin_time": 2040}]})
+                                                              "text": "那晚风很大，爷爷的灯塔熄了。",
+                                                              "words": [{"text": "那晚风很大爷爷的灯塔", "begin_time": 120},
+                                                                        {"text": "熄", "begin_time": 2040}]})
     monkeypatch.setattr(timing, "brightness_series",
                         lambda *a, **k: [(i * 0.25, 200.0 if i < 14 else 20.0) for i in range(20)])   # dark from 3.5 s
     return pid
@@ -192,7 +196,7 @@ def test_rescore_before_pick(tmp_path, monkeypatch):
     s = store.get(pid)["shots"][0]
     a0 = s["attempts_video"][0]
     assert a0["qa"]["qa_version"] == qa.QA_VERSION and a0["qa_history"][0]["total_score"] == 86.5
-    assert s["video"] == "videos/a0.mp4" and s["v2_status"] == "QA Passed"
+    assert s["video"] == "videos/a0.mp4" and s["v2_status"] == qa.PASSED
 
 
 # ------------------------------------------------------------------ R7: per-run cap
@@ -226,8 +230,8 @@ def _review_project(tmp_path):
                                                                                    "review_reasons": ["口型评委意见不一致"]}}]
     with store.edit(pid) as px:
         px["shots"] = [{"id": "S10", "action": "x", "duration": 4, "video": "videos/c1.mp4", "attempts_video": atts,
-                        "qa_video": atts[1]["qa"], "v2_status": "Manual Review"},
-                       {"id": "S11", "action": "y", "duration": 4, "v2_status": "QA Passed"}]
+                        "qa_video": atts[1]["qa"], "v2_status": "Needs Review"},
+                       {"id": "S11", "action": "y", "duration": 4, "v2_status": "Passed"}]
     return pid
 
 
@@ -239,10 +243,10 @@ def test_human_review_pass_keeps_ai_scores(tmp_path):
         pipeline.human_review(pid, "S10", "pass", reason="")
     rec = pipeline.human_review(pid, "S10", "pass", attempt=0, reason="V1 口型自然", reviewer="Leo")
     s = store.get(pid)["shots"][0]
-    assert s["v2_status"] == qa.HUMAN_PASSED and s["video"] == "videos/c0.mp4" and rec["status_before"] == "Manual Review"
+    assert s["v2_status"] == qa.APPROVED and s["video"] == "videos/c0.mp4" and rec["status_before"] == qa.NEEDS_REVIEW
     assert s["attempts_video"][1]["qa"]["total_score"] == 76 and s["review_log"][0]["reviewer"] == "Leo"
     c = pipeline.review_queue(pid)["counts"]
-    assert c["human_passed"] == 1 and c["ai_passed"] == 1 and c["manual_review"] == 0
+    assert c["approved"] == 1 and c["passed"] == 1 and c["needs_review"] == 0 and c["accepted"] == 2
     assert pipeline._human_locked(s)
 
 
@@ -250,7 +254,7 @@ def test_human_fail_and_script_issue(tmp_path):
     pid = _review_project(tmp_path)
     pipeline.human_review(pid, "S10", "fail", reason="嘴不动", fix_request="让小禾正对镜头说话")
     s = store.get(pid)["shots"][0]
-    assert s["v2_status"] == "Failed" and s["human_fix_request"] == "让小禾正对镜头说话"
+    assert s["v2_status"] == qa.REJECTED and s["human_fix_request"] == "让小禾正对镜头说话"
     assert pipeline._with_human_request(s, {"issues": ["a"]})["issues"][0].startswith("人工审核要求")
     pipeline.human_review(pid, "S10", "script_issue", reason="剧本要求自相矛盾")
     s = store.get(pid)["shots"][0]
@@ -261,7 +265,7 @@ def test_review_api(tmp_path):
     pid = _review_project(tmp_path)
     c = TestClient(app)
     r = c.get(f"/api/projects/{pid}/review")
-    assert r.status_code == 200 and r.json()["counts"]["manual_review"] == 1
+    assert r.status_code == 200 and r.json()["counts"]["needs_review"] == 1
     assert c.post(f"/api/projects/{pid}/shots/S10/review", json={"decision": "pass"}).status_code == 400
     assert c.post(f"/api/projects/{pid}/shots/S99/review", json={"decision": "pass", "reason": "x"}).status_code == 404
     r = c.post(f"/api/projects/{pid}/shots/S10/review", json={"decision": "pass", "attempt": 1, "reason": "可接受", "reviewer": "Leo"})
@@ -275,7 +279,8 @@ def test_not_a_state_issue_is_scored_not_hard_failed(monkeypatch, tmp_path):
     monkeypatch.setattr(qa.llm, "vision_json",
                         lambda p, i, model=None: {"verdict": "not_state"} if "第二位质检评委" in p else dict(first))
     r = qa.evaluate_shot_video(None, {}, {"id": "S03", "action": "渔船冲向暗礁", "duration": 4}, _clip(tmp_path), check_audio=False)
-    assert r["hard_fail"] is False and r["needs_review"] is False and r["state_confirmation"]["verdict"] == "not_state"
+    assert r["hard_fail"] is False and r["state_confirmation"]["verdict"] == "not_state"
+    assert not [f for f in r["flags"] if f["check"] == "state"]          # only the low score is flagged
 
 
 def test_brightness_measurement_overrides_end_state_judge(tmp_path, monkeypatch):

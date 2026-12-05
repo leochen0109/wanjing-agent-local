@@ -1,20 +1,45 @@
 """FastAPI server: REST API + static web UI.  Run:  python run.py  →  http://127.0.0.1:8765"""
 from __future__ import annotations
 
+import os
+import threading
+import time
 from pathlib import Path
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import llm, pipeline, qa, settings, store
+from . import ab, calibration, llm, pipeline, qa, runs, settings, store
 from .agents import orchestrator as orch
 from .agents import skills as sk
 from .providers.dashscope import VOICES, DashScope
+from .tools import covers as covers_tool
+from .tools import model_compare
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 app = FastAPI(title="万镜 Agent · 本地版")
 app.mount("/static", StaticFiles(directory=WEB), name="static")
+STARTED = time.time()
+SERVICE = {"stop_requested": False}
+
+
+@app.on_event("startup")
+def _startup():
+    """Spec §10.1: runs left over from a previous process are marked interrupted; tasks it had
+    submitted are recovered; old status names are migrated; known-bad model names are reported."""
+    interrupted = runs.mark_interrupted_all()
+    migrated = 0
+    for pdir in store.PROJECTS_DIR.glob("*"):
+        if (pdir / "project.json").exists():
+            try:
+                migrated += pipeline.migrate_statuses(pdir.name)
+            except Exception:
+                continue
+    if settings.media_mode() == "real":
+        runs.recover_all_async()
+    SERVICE["startup"] = {"interrupted_runs": interrupted, "migrated_statuses": migrated,
+                          "model_warnings": settings.model_warnings()}
 
 
 def _p(pid: str) -> dict:
@@ -54,7 +79,8 @@ def lib_file(name: str):
 # ------------------------------------------------------------------ meta & settings
 @app.get("/api/meta")
 def meta():
-    return {"skills": sk.SKILLS, "styles": sk.styles(), "voices": VOICES, "settings": settings.public_view()}
+    skills = [{**x, "cover": covers_tool.cover_url(x["id"])} for x in sk.SKILLS]
+    return {"skills": skills, "styles": sk.styles(), "voices": VOICES, "settings": settings.public_view()}
 
 
 @app.get("/api/settings")
@@ -129,6 +155,7 @@ def get_project(pid: str, rev: int = -1):
     out = {k: v for k, v in p.items() if k != "llm_messages"}
     out["running"] = rt.get("running", False)
     out["media_mode"] = settings.media_mode()
+    out["runs"] = runs.list_runs(pid, 8)
     return out
 
 
@@ -349,7 +376,234 @@ def action(pid: str, body: dict = Body(...)):
         raise HTTPException(400, f"未知操作 {name}")
     label, fn = ACTIONS[name]
     kwargs = {k: v for k, v in body.items() if k != "action"}
-    return _busy(orch.run_action(pid, label, lambda r: fn(r, **kwargs)))
+    return _busy(orch.run_action(pid, label, lambda r: fn(r, **kwargs), kind=name, params=kwargs))
+
+
+# ------------------------------------------------------------------ persistent runs (spec §10.1)
+@app.get("/api/projects/{pid}/runs")
+def list_runs(pid: str):
+    _p(pid)
+    return {"runs": runs.list_runs(pid), "pending_tasks": store.get(pid).get("pending_tasks") or {}}
+
+
+@app.post("/api/projects/{pid}/runs/{run_id}/resume")
+def resume_run(pid: str, run_id: str):
+    _p(pid)
+    run = runs.get(pid, run_id)
+    if not run:
+        raise HTTPException(404, "运行不存在")
+    if run["status"] not in (runs.INTERRUPTED, runs.FAILED, runs.CANCELLED):
+        raise HTTPException(400, f"该运行状态为 {run['status']}，无需继续")
+    kind = run.get("kind")
+    if kind not in ACTIONS:
+        raise HTTPException(400, "这类运行不能自动继续，请重新发起")
+    kwargs = dict(run.get("params") or {})
+    if kind == "review_shots":          # only the shots not finished last time
+        done = {i.split(":", 1)[1] for i in run.get("done_items") or [] if i.startswith("review:")}
+        ids = kwargs.get("ids") or [x["id"] for x in store.get(pid)["shots"]]
+        kwargs["ids"] = [i for i in ids if i not in done]
+        if not kwargs["ids"]:
+            runs.finish(pid, run_id, runs.DONE, result={"note": "全部镜头已完成"})
+            return {"ok": True, "nothing_left": True}
+    label, fn = ACTIONS[kind]
+    return _busy(orch.run_action(pid, f"{label}（继续）", lambda r: fn(r, **kwargs), kind=kind, params=kwargs,
+                                 resume_of=run_id))
+
+
+@app.post("/api/projects/{pid}/shots/{sid}/use_candidate")
+def use_candidate(pid: str, sid: str, body: dict = Body(...)):
+    _p(pid)
+    try:
+        return pipeline.use_candidate(pid, sid, int(body.get("attempt")), body.get("reviewer", ""))
+    except KeyError:
+        raise HTTPException(404, "分镜不存在")
+    except (TypeError, ValueError) as e:
+        raise HTTPException(400, str(e))
+
+
+@app.patch("/api/projects/{pid}/meta")
+def patch_meta(pid: str, body: dict = Body(...)):
+    _p(pid)
+    allowed = {k: v for k, v in body.items() if k in ("source_project", "title")}
+    if "source_project" in allowed and allowed["source_project"]:
+        _p(allowed["source_project"])
+    with store.edit(pid) as px:
+        px.update(allowed)
+    return {"ok": True, **allowed}
+
+
+# ------------------------------------------------------------------ V1 / V2 blind comparison (spec §8.3)
+@app.get("/api/projects/{pid}/ab")
+def ab_state(pid: str):
+    _p(pid)
+    try:
+        return ab.state(pid)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/projects/{pid}/ab/{sid}")
+def ab_choose(pid: str, sid: str, body: dict = Body(...)):
+    _p(pid)
+    try:
+        return ab.choose(pid, sid, body.get("choice", ""), body.get("reason", ""), body.get("reviewer", ""))
+    except KeyError:
+        raise HTTPException(404, "该镜头没有可对比的两个版本")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/projects/{pid}/ab_export")
+def ab_export(pid: str):
+    _p(pid)
+    return {"ok": True, "path": str(ab.export(pid))}
+
+
+# ------------------------------------------------------------------ calibration (spec §5.5)
+@app.get("/api/calibration")
+def calibration_report():
+    return calibration.summarize()
+
+
+# ------------------------------------------------------------------ homepage covers (spec §3)
+@app.get("/api/covers")
+def covers_status():
+    return covers_tool.status()
+
+
+@app.post("/api/covers/generate")
+def covers_generate(body: dict = Body(default={})):
+    ids = body.get("skills") or None
+    if ids and any(i not in covers_tool.skill_ids() for i in ids):
+        raise HTTPException(400, "未知技能")
+    if not covers_tool.generate_async(ids, int(body.get("n", 3))):
+        raise HTTPException(409, "封面正在生成中")
+    return {"ok": True}
+
+
+@app.post("/api/covers/select")
+def covers_select(body: dict = Body(...)):
+    try:
+        return covers_tool.select(body.get("skill", ""), body.get("file", ""), body.get("reviewer", ""))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/covers/candidates/{skill}/{name}")
+def cover_candidate(skill: str, name: str):
+    f = (covers_tool.CAND_DIR / skill / name).resolve()
+    if covers_tool.CAND_DIR.resolve() not in f.parents or not f.exists():
+        raise HTTPException(404)
+    return FileResponse(f)
+
+
+# ------------------------------------------------------------------ model comparison (spec §11)
+@app.get("/api/model_compare")
+def mc_status():
+    r = model_compare.latest()
+    return {"job": dict(model_compare.STATE), "latest": r and {**{k: r.get(k) for k in ("run_id", "project", "spent_cny",
+                                                                                       "error", "routes_applied", "started", "ended")},
+                                                                "items": model_compare.blind_view(r),
+                                                                "revealed": [{"type": i["type"], "left_model": i["left_model"],
+                                                                              "clips": i["clips"]} for i in r.get("items", [])]
+                                                                if len(r.get("choices") or {}) >= len(r.get("items") or [1]) else None},
+            "routes": settings.load().get("video_model_routes") or {}}
+
+
+@app.post("/api/model_compare/run")
+def mc_run(body: dict = Body(...)):
+    _p(body.get("project", ""))
+    if not model_compare.run_async(body["project"], float(body.get("budget", 40))):
+        raise HTTPException(409, "对比正在进行中")
+    return {"ok": True}
+
+
+@app.post("/api/model_compare/{run_id}/choose")
+def mc_choose(run_id: str, body: dict = Body(...)):
+    try:
+        return model_compare.choose(run_id, body.get("type", ""), body.get("choice", ""), body.get("reason", ""))
+    except KeyError:
+        raise HTTPException(404)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/model_compare/{run_id}/apply")
+def mc_apply(run_id: str):
+    try:
+        return {"routes": model_compare.apply_routes(run_id)}
+    except KeyError:
+        raise HTTPException(404)
+
+
+@app.get("/model_compare/{run_id}/{name}")
+def mc_file(run_id: str, name: str):
+    f = (model_compare.BASE / run_id / name).resolve()
+    if model_compare.BASE.resolve() not in f.parents or not f.exists():
+        raise HTTPException(404)
+    return FileResponse(f)
+
+
+# ------------------------------------------------------------------ service status and stop (spec §10.2)
+def _active_runs() -> list[dict]:
+    out = []
+    for pdir in store.PROJECTS_DIR.glob("*"):
+        if store.runtime(pdir.name).get("running"):
+            rid = store.runtime(pdir.name).get("run_id")
+            run = runs.get(pdir.name, rid) if rid else None
+            out.append({"project": pdir.name, "run": run and {k: run.get(k) for k in ("id", "label", "progress", "started", "cost_used")}})
+    if covers_tool.STATE["running"]:
+        out.append({"project": "", "run": {"label": "首页封面生成", "progress": dict(covers_tool.STATE)}})
+    if model_compare.STATE["running"]:
+        out.append({"project": "", "run": {"label": "模型对比", "progress": dict(model_compare.STATE)}})
+    return out
+
+
+def _today_spend() -> float:
+    start = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
+    total = 0.0
+    for pdir in store.PROJECTS_DIR.glob("*"):
+        if not (pdir / "project.json").exists():
+            continue
+        try:
+            for c in store.get(pdir.name).get("api_calls") or []:
+                if float(c.get("ts") or 0) >= start:
+                    total += float(c.get("est_cost_cny") or 0)
+        except Exception:
+            continue
+    return round(total, 2)
+
+
+@app.get("/api/service")
+def service_status():
+    return {"pid": os.getpid(), "started": STARTED, "uptime_s": round(time.time() - STARTED), "active": _active_runs(),
+            "today_spend_cny": _today_spend(), "stop_requested": SERVICE["stop_requested"],
+            "startup": SERVICE.get("startup") or {}, "media_mode": settings.media_mode()}
+
+
+def _exit_soon(delay: float = 1.0):
+    threading.Timer(delay, lambda: os._exit(0)).start()
+
+
+@app.post("/api/service/stop")
+def service_stop(body: dict = Body(default={})):
+    """Refuse to stop while work is running, unless asked to wait for it (spec §10.2)."""
+    active = _active_runs()
+    if body.get("when") == "after_runs":
+        SERVICE["stop_requested"] = True
+
+        def wait():
+            while _active_runs():
+                time.sleep(3)
+            os._exit(0)
+        threading.Thread(target=wait, daemon=True).start()
+        return {"ok": True, "waiting_for": len(active)}
+    if active:
+        raise HTTPException(409, f"有 {len(active)} 个运行正在进行，停止会中断它们。可选择“等待当前运行结束后停止”。")
+    if body.get("dry_run"):
+        return {"ok": True, "dry_run": True}
+    _exit_soon()
+    return {"ok": True, "stopping": True}
 
 
 # ------------------------------------------------------------------ manual review (spec §9.3.1)

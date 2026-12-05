@@ -145,6 +145,20 @@ docs/                        架构、API、扩展文档
 data/                        运行后生成：设置、项目、资产库（已 gitignore）
 ```
 
+## 🧰 V2 工具（规格第 3 版）
+
+| 命令 / 位置 | 用途 |
+| :--- | :--- |
+| 设置页「首页封面」或 `python -m app.tools.covers generate` / `select` | 为九个技能生成封面候选、人工挑选，选定后写入 `web/assets/covers/`（WebP + `manifest.json`） |
+| 项目页「QA 审核」 | 处理 `Needs Review` 镜头：人工通过（可选候选）、人工判失败（可附修复要求并重新生成）、标记剧本问题 |
+| 项目页「V1/V2 对比」 | 对有来源项目的 V2 项目逐镜盲选，结果写入 `reports/V2/ab_review.json` |
+| `python -m app.tools.calibrate [--apply]` | 用人工结论统计各类模型检查的精确率与召回率；达到门槛的检查才可单独判失败 |
+| 设置页「模型对比」或 `python -m app.tools.model_compare run --project <id>` | Wan 3.0 与 Wan 2.7 盲选对比，按选择设置镜头类型路由 |
+| `python -m app.tools.scan_secrets` | 扫描日志、报告、项目数据中是否出现 API Key |
+| 设置页「服务状态」 | 查看运行时长、正在进行的运行、今日花费；有运行时拒绝直接停止 |
+
+后台运行（制作、质检、修复）会写入 `data/projects/<id>/runs/`，服务重启后显示为“已中断”，可在故事板顶部点「继续」，只处理未完成的部分；已提交给模型的任务会在重启后继续取回结果，不会重复付费。
+
 ## 🧪 开发与测试
 
 ```bash

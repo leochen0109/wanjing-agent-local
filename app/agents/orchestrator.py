@@ -11,7 +11,7 @@ import threading
 import time
 import traceback
 
-from .. import llm, pipeline, settings, store
+from .. import llm, pipeline, runs, settings, store
 from . import crew
 from . import skills as sk
 
@@ -128,6 +128,7 @@ class Runner:
         self.entry_id: str | None = None
 
     def progress(self, done: int, total: int, label: str) -> None:
+        runs.progress(self.pid, done, total, label)
         if self.entry_id:
             store.chat_update(self.pid, self.entry_id, progress={"done": done, "total": total, "label": label})
 
@@ -365,6 +366,8 @@ def run_turn(pid: str, text: str, mode: str = "create", skill: str = "", attachm
     rt = store.runtime(pid)
     rt.update(running=True, cancel=False)
     runner = Runner(pid)
+    run = runs.start(pid, "agent_turn", f"Agent：{text[:30]}", {"mode": mode, "skill": skill})
+    status, err = runs.DONE, ""
     try:
         p = store.get(pid)
         history = _trim_history(p.get("llm_messages", []))
@@ -420,11 +423,16 @@ def run_turn(pid: str, text: str, mode: str = "create", skill: str = "", attachm
         with store.edit(pid) as px:
             px["llm_messages"] = history
     except llm.LLMError as e:
+        status, err = runs.FAILED, str(e)
         store.chat_add(pid, {"role": "assistant", "text": f"⚠️ {e}", "error": True})
     except Exception as e:  # noqa: BLE001
+        status, err = runs.FAILED, str(e)
         traceback.print_exc()
         store.chat_add(pid, {"role": "assistant", "text": f"⚠️ 出错了：{e}", "error": True})
     finally:
+        if rt.get("cancel"):
+            status = runs.CANCELLED
+        runs.finish(pid, run["id"], status, error=err)
         rt.update(running=False, cancel=False)
 
 
@@ -438,26 +446,33 @@ def start_turn(pid: str, text: str, mode: str = "create", skill: str = "", attac
     return True
 
 
-def run_action(pid: str, label: str, fn, *args, **kwargs) -> bool:
-    """Run a direct UI action (button on a card) in the background, shown in the chat as a tool card."""
+def run_action(pid: str, label: str, fn, *args, kind: str = "", params: dict | None = None,
+               resume_of: str = "", **kwargs) -> bool:
+    """Run a direct UI action (button on a card) in the background, shown in the chat as a tool card.
+    Every action is a persistent run (spec §10.1) so it survives a refresh and can be continued."""
     rt = store.runtime(pid)
     if rt.get("running"):
         return False
     rt.update(running=True, cancel=False)
+    run = runs.start(pid, kind or "action", label, params or {}, resume_of=resume_of)
 
     def work():
         runner = Runner(pid)
-        eid = store.chat_add(pid, {"role": "tool", "name": "ui_action", "label": label, "status": "running", "started": time.time()})
+        eid = store.chat_add(pid, {"role": "tool", "name": "ui_action", "label": label, "status": "running",
+                                   "started": time.time(), "run_id": run["id"]})
         runner.entry_id = eid
         t0 = time.time()
         try:
             res = fn(runner, *args, **kwargs)
             store.chat_update(pid, eid, status="done", result=res, elapsed=round(time.time() - t0, 1))
+            runs.finish(pid, run["id"], runs.DONE, result=res)
         except pipeline.Cancelled:
             store.chat_update(pid, eid, status="cancelled")
+            runs.finish(pid, run["id"], runs.CANCELLED)
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             store.chat_update(pid, eid, status="failed", result={"error": str(e)[:500]})
+            runs.finish(pid, run["id"], runs.FAILED, error=str(e))
         finally:
             rt.update(running=False, cancel=False)
 

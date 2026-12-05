@@ -4,6 +4,7 @@ imageio-ffmpeg so nothing has to be installed system-wide (works on Windows)."""
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
@@ -374,8 +375,29 @@ def transition_spec(name: str) -> tuple[str, float]:
     return ("fade", 0.04)     # hard cut (one frame)
 
 
+def duck_expr(windows: list[tuple[float, float]], duck_db: float = 10.0, ramp: float = 0.3) -> str:
+    """ffmpeg volume expression: 1.0 outside voice windows, -duck_db inside, with linear ramps.
+    Overlapping windows are merged first so the expression stays short."""
+    merged: list[list[float]] = []
+    for a, b in sorted((max(0.0, a), b) for a, b in windows if b > a):
+        if merged and a <= merged[-1][1] + 2 * ramp:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    if not merged:
+        return "1"
+    g = 10 ** (-duck_db / 20)
+    parts = [f"clip((t-{a - ramp:.2f})/{ramp},0,1)*clip(({b + ramp:.2f}-t)/{ramp},0,1)" for a, b in merged]
+    inside = parts[0]
+    for p_ in parts[1:]:
+        inside = f"max({inside},{p_})"
+    return f"1-{1 - g:.4f}*{inside}"
+
+
 def concat_xfade(clips: list, durations: list[float], transitions: list[str], out: str | Path,
-                 bgm: str | Path | None = None, bgm_volume: float = 0.22, crf: int = 18) -> tuple[Path, list[float]]:
+                 bgm: str | Path | None = None, bgm_volume: float = 0.22, crf: int = 18,
+                 voice_windows: list[list[tuple[float, float]]] | None = None,
+                 duck_db: float = 10.0) -> tuple[Path, list[float]]:
     """Join uniform clips with real xfade/acrossfade transitions (transitions[i] = into clip i).
     Returns (path, start time of every clip in the final timeline)."""
     n = len(clips)
@@ -404,7 +426,11 @@ def concat_xfade(clips: list, durations: list[float], transitions: list[str], ou
     if bgm:
         args += ["-stream_loop", "-1", "-i", bgm]
         fo = max(0.0, length - 2.5)
-        fc.append(f"[{n}:a]volume={bgm_volume},afade=t=in:d=1.5,afade=t=out:st={fo:.2f}:d=2.5,atrim=0:{length:.2f}[bg]")
+        duck = ""
+        if voice_windows:      # spec §7.2: music drops while someone speaks
+            wins = [(starts[i] + a, starts[i] + b) for i, ws in enumerate(voice_windows[:n]) for a, b in ws]
+            duck = f",volume='{duck_expr(wins, duck_db)}':eval=frame"
+        fc.append(f"[{n}:a]volume={bgm_volume}{duck},afade=t=in:d=1.5,afade=t=out:st={fo:.2f}:d=2.5,atrim=0:{length:.2f}[bg]")
         fc.append(f"{aprev}[bg]amix=inputs=2:duration=first:normalize=0[amix]")
         alabel = "[amix]"
     args += ["-filter_complex", ";".join(fc), "-map", vprev, "-map", alabel, "-t", f"{length:.2f}",
@@ -424,6 +450,55 @@ def concat_xfade(clips: list, durations: list[float], transitions: list[str], ou
             acc += dd
         return p, starts
     return Path(out), starts
+
+
+def loudness(path: str | Path) -> dict:
+    """Integrated loudness (LUFS), true peak (dBTP) and loudness range via ebur128."""
+    flags = 0x08000000 if sys.platform == "win32" else 0
+    p = subprocess.run([ffmpeg(), "-hide_banner", "-nostats", "-i", str(path), "-map", "0:a:0",
+                        "-af", "ebur128=peak=true", "-f", "null", "-"], capture_output=True, creationflags=flags)
+    txt = p.stderr.decode("utf-8", "ignore")
+    summ = txt[txt.rfind("Summary:"):] if "Summary:" in txt else txt
+    i = re.search(r"I:\s*(-?[\d.]+)\s*LUFS", summ)
+    tp = re.search(r"Peak:\s*(-?[\d.]+)\s*dBFS", summ)
+    lra = re.search(r"LRA:\s*(-?[\d.]+)\s*LU", summ)
+    return {"lufs": float(i.group(1)) if i else None, "true_peak_db": float(tp.group(1)) if tp else None,
+            "lra": float(lra.group(1)) if lra else None}
+
+
+def loudnorm(src: str | Path, out: str | Path, target_i: float = -16.0, target_tp: float = -1.0) -> Path:
+    """Two-pass EBU R128 normalisation of the audio; video stream copied untouched."""
+    flags = 0x08000000 if sys.platform == "win32" else 0
+    first = f"loudnorm=I={target_i}:TP={target_tp}:LRA=11:print_format=json"
+    p = subprocess.run([ffmpeg(), "-hide_banner", "-nostats", "-i", str(src), "-af", first, "-f", "null", "-"],
+                       capture_output=True, creationflags=flags)
+    txt = p.stderr.decode("utf-8", "ignore")
+    m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", txt, re.S)
+    af = first.replace(":print_format=json", "")
+    if m:
+        j = json.loads(m.group(0))
+        af += (f":measured_I={j['input_i']}:measured_TP={j['input_tp']}:measured_LRA={j['input_lra']}"
+               f":measured_thresh={j['input_thresh']}:offset={j['target_offset']}:linear=true")
+    run(["-i", src, "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-af", af + ",aresample=44100",
+         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out])
+    return Path(out)
+
+
+def join_music(parts: list[str | Path], out: str | Path, xfade: float = 2.0) -> Path:
+    """Join generated music segments with crossfades."""
+    if len(parts) == 1:
+        run(["-i", parts[0], "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2", out])
+        return Path(out)
+    args: list = []
+    for p_ in parts:
+        args += ["-i", p_]
+    fc, prev = [], "[0:a]"
+    for i in range(1, len(parts)):
+        lab = f"[m{i}]"
+        fc.append(f"{prev}[{i}:a]acrossfade=d={xfade}:c1=tri:c2=tri{lab}")
+        prev = lab
+    run(args + ["-filter_complex", ";".join(fc), "-map", prev, "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2", out])
+    return Path(out)
 
 
 def ambient_score(out: str | Path, seconds: float, mood: str = "calm") -> Path:
