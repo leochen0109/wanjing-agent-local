@@ -335,6 +335,7 @@ def render_anchors(pid: str, ids: list[str] | None = None, force: bool = False, 
                         x["image"] = store.rel(pid, out)
                         x.setdefault("history", []).append(x["image"])
                         _status(x, "image", "done")
+            runs.mark_done(pid, f"anchor:{a['id']}")
         except Exception as e:  # noqa: BLE001
             with store.edit(pid) as pp:
                 for x in pp["anchors"]:
@@ -523,6 +524,7 @@ def render_keyframes(pid: str, ids: list[str] | None = None, force: bool = False
                         _status(s, "keyframe", "done")
                     if s.get("video"):
                         _status(s, "video", "stale")
+        runs.mark_done(pid, f"keyframe:{shot['id']}")
 
     errs = _parallel(pid, todo, one, m.s.get("image_workers", 3), progress, "分镜首帧")
     return {"rendered": len(todo) - len(errs), "failed": len(errs), "errors": errs[:3], "mode": m.mode}
@@ -685,9 +687,10 @@ def render_videos(pid: str, ids: list[str] | None = None, force: bool = False, p
                             s["video_real"] = real
                             s["video_has_voice"] = bool(real and has_voice)
                             s.setdefault("history_video", []).append(s["video"])
-                            s["v2_status"] = "Completed"
+                            s["v2_status"] = qa.PASSED
                             _status(s, "video", "done", fallback_err)
                     px["output"] = {**px.get("output", {}), "stale": True}
+                runs.mark_done(pid, f"video:{shot['id']}")
                 return
             except Exception as e:
                 with store.edit(pid) as px:
@@ -863,6 +866,7 @@ def render_videos(pid: str, ids: list[str] | None = None, force: bool = False, p
                 sx["v2_status"] = "Failed"
                 _status(sx, "video", "failed", "；".join((best_qa.get("hard_fail_reasons") or best_qa.get("issues", []))[:2]) or "QA未通过")
             px["output"] = {**px.get("output", {}), "stale": True}
+        runs.mark_done(pid, f"video:{shot['id']}")
 
     errs = _parallel(pid, todo, one, m.s.get("video_workers", 2), progress, "镜头视频")
     return {"rendered": len(todo) - len(errs), "failed": len(errs), "errors": errs[:3], "mode": m.mode if mode != "animatic" else "animatic"}
@@ -1486,7 +1490,7 @@ def review_queue(pid: str) -> dict:
     for s in p["shots"]:
         q = s.get("qa_video") or {}
         st = qa.normalize_status(s.get("v2_status"))
-        if st not in (qa.NEEDS_REVIEW, qa.SCRIPT_ISSUE, qa.REJECTED) and not s.get("review_log"):
+        if st not in (qa.NEEDS_REVIEW, qa.SCRIPT_ISSUE, qa.FAILED, qa.REJECTED) and not s.get("review_log"):
             continue
         reasons = list(q.get("review_reasons") or [])
         if not reasons and st == qa.NEEDS_REVIEW:
@@ -1604,12 +1608,58 @@ def _choose_bgm(pid: str, seconds: float, d: Path, stamp: str) -> tuple[Path | N
     return media.ambient_score(d / f"score_{stamp}.wav", seconds, mood), f"ambient-{mood}", note
 
 
-def assemble(pid: str, subtitles: bool | None = None, progress: Progress = _noop) -> dict:
+def upload_shot_video(pid: str, sid: str, filename: str, data: bytes) -> dict:
+    """Replace a shot's current video with an uploaded clip (supports QA-5 and manual overrides)."""
+    ext = Path(filename or "clip.mp4").suffix.lower() or ".mp4"
+    pdir = store.project_dir(pid)
+    out = pdir / "videos" / f"{sid}_upload_{int(time.time() * 1000)}{ext}"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(data)
+    rel = store.rel(pid, out)
+    with store.edit(pid) as px:
+        sx = next((x for x in px["shots"] if x["id"] == sid), None)
+        if sx is None:
+            out.unlink(missing_ok=True)
+            raise KeyError(sid)
+        atts = list(sx.get("attempts_video") or [])
+        rec = {
+            "attempt": max((int(a.get("attempt") or 0) for a in atts), default=0) + 1,
+            "source": "upload",
+            "ts": time.time(),
+            "model": "upload",
+            "mode": "upload",
+            "keyframe": sx.get("keyframe", ""),
+            "image_prompt": sx.get("image_prompt", ""),
+            "video_prompt": sx.get("video_prompt", ""),
+            "path": rel,
+            "video_real": True,
+            "video_has_voice": False,
+        }
+        atts.append(rec)
+        sx["attempts_video"] = atts
+        sx["video"] = rel
+        sx["video_real"] = True
+        sx["video_has_voice"] = False
+        sx["selected_source"] = "upload"
+        sx.setdefault("history_video", []).append(rel)
+        sx.pop("human_review", None)
+        sx.pop("qa_video", None)
+        sx["v2_status"] = qa.PENDING
+        _status(sx, "video", "done")
+        px["output"] = {**px.get("output", {}), "stale": True}
+        return sx
+
+
+def assemble(pid: str, subtitles: bool | None = None, progress: Progress = _noop, allow_failed: bool = False) -> dict:
     s0 = settings.load()
     subtitles = s0.get("burn_subtitles", True) if subtitles is None else subtitles
     p = store.get(pid)
     if not p["shots"]:
         raise RuntimeError("还没有分镜")
+    if not allow_failed:
+        bad = [s["id"] for s in p["shots"] if qa.normalize_status(s.get("v2_status")) in (qa.FAILED, qa.REJECTED)]
+        if bad:
+            raise RuntimeError(f"存在未通过质检的镜头（{'、'.join(bad)}），请先在「QA 审核」中修复或人工确认后再合成成片")
     size = media.frame_size(p["settings"]["aspect"], int(s0.get("render_height") or 1080))
     crf = int(s0.get("render_crf") or 18)
     d = store.project_dir(pid) / "render"

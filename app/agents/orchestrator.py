@@ -11,7 +11,7 @@ import threading
 import time
 import traceback
 
-from .. import llm, pipeline, runs, settings, store
+from .. import llm, pipeline, qa, runs, settings, store
 from . import crew
 from . import skills as sk
 
@@ -304,24 +304,33 @@ class Runner:
         order = ["anchors", "storyboard", "keyframes", "videos", "assemble"]
         res = {}
         start = order.index(from_step) if from_step in order else 0
-        for step in order[start:]:
-            pipeline._check(self.pid)
-            if step == "anchors":
-                if not store.get(self.pid)["anchors"]:
-                    self.design_anchors()
-                res["anchors"] = pipeline.render_anchors(self.pid, progress=self.progress)
-            elif step == "storyboard":
-                if not store.get(self.pid)["shots"]:
-                    res["storyboard"] = self.plan_storyboard()
-            elif step == "keyframes":
-                res["keyframes"] = pipeline.render_keyframes(self.pid, progress=self.progress)
-            elif step == "videos":
-                pipeline.synth_voices(self.pid, progress=self.progress)
-                res["videos"] = pipeline.render_videos(self.pid, progress=self.progress)
-            elif step == "assemble":
-                out = pipeline.assemble(self.pid, progress=self.progress)
-                res["film"] = {"video": out["video"], "duration": out["duration"], "real_video_shots": out["real_shots"]}
-        return res
+        has_run = bool((store.get(self.pid).get("cost") or {}).get("run"))
+        cap = float(settings.load().get("run_cap_cny") or 60.0)
+
+        def _exec():
+            for step in order[start:]:
+                pipeline._check(self.pid)
+                if step == "anchors":
+                    if not store.get(self.pid)["anchors"]:
+                        self.design_anchors()
+                    res["anchors"] = pipeline.render_anchors(self.pid, progress=self.progress)
+                elif step == "storyboard":
+                    if not store.get(self.pid)["shots"]:
+                        res["storyboard"] = self.plan_storyboard()
+                elif step == "keyframes":
+                    res["keyframes"] = pipeline.render_keyframes(self.pid, progress=self.progress)
+                elif step == "videos":
+                    pipeline.synth_voices(self.pid, progress=self.progress)
+                    res["videos"] = pipeline.render_videos(self.pid, progress=self.progress)
+                elif step == "assemble":
+                    out = pipeline.assemble(self.pid, progress=self.progress)
+                    res["film"] = {"video": out["video"], "duration": out["duration"], "real_video_shots": out["real_shots"]}
+            return res
+
+        if has_run:
+            return _exec()
+        with qa.budget_run(self.pid, cap, "一键成片"):
+            return _exec()
 
     def set_bgm(self, upload_path: str):
         with store.edit(self.pid) as p:

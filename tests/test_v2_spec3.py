@@ -451,3 +451,77 @@ def test_project_api_includes_runs_and_candidates(tmp_path):
     assert body["runs"][0]["kind"] == "assemble"
     assert c.post(f"/api/projects/{pid}/shots/S01/use_candidate", json={"attempt": 9}).status_code == 400
     assert c.patch(f"/api/projects/{pid}/meta", json={"source_project": "nope"}).status_code == 404
+
+
+def test_meta_includes_cover_alt(cover_dirs):
+    c = TestClient(app)
+    skills = c.get("/api/meta").json()["skills"]
+    assert len(skills) == 9
+    assert all(s.get("cover_alt") and s["name"] in s["cover_alt"] for s in skills)
+
+
+def test_upload_shot_video_and_qa5_black_screen(tmp_path, monkeypatch):
+    pid = _project_with_video(tmp_path, 1)
+    a, b = _moving(tmp_path, "qa5_a.mp4", 1.2), tmp_path / "qa5_black.mp4"
+    media.run(["-f", "lavfi", "-i", "color=black:size=640x360:rate=24:duration=1.2", "-pix_fmt", "yuv420p", b])
+    black = tmp_path / "black_mid.mp4"
+    media.run(["-i", a, "-i", b, "-i", a, "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]", "-map", "[v]",
+               "-pix_fmt", "yuv420p", black])
+    c = TestClient(app)
+    r = c.post(f"/api/projects/{pid}/shots/S01/video", files={"file": ("black.mp4", black.read_bytes(), "video/mp4")})
+    assert r.status_code == 200
+    shot = r.json()
+    assert shot["selected_source"] == "upload" and shot["v2_status"] == qa.PENDING
+    assert c.post(f"/api/projects/{pid}/shots/S99/video", files={"file": ("b.mp4", b"x", "video/mp4")}).status_code == 404
+
+    monkeypatch.setattr(qa.llm, "vision_json", lambda p, i, model=None: dict(FIRST_OK))
+    pipeline.review_all_shots(pid, ["S01"], check_audio=False)
+    s_after = store.get(pid)["shots"][0]
+    assert s_after["v2_status"] == qa.FAILED
+    assert any("黑屏" in x for x in s_after["qa_video"]["l1_failures"])
+    q = pipeline.review_queue(pid)
+    assert any(it["id"] == "S01" and it["status"] == qa.FAILED for it in q["items"])
+
+
+def test_assemble_blocks_failed_and_rejected_shots(tmp_path):
+    pid = _project_with_video(tmp_path, 2)
+    with store.edit(pid) as px:
+        px["shots"][0]["v2_status"] = qa.PASSED
+        px["shots"][1]["v2_status"] = qa.FAILED
+    with pytest.raises(RuntimeError, match="S02"):
+        pipeline.assemble(pid)
+    with store.edit(pid) as px:
+        px["shots"][1]["v2_status"] = qa.REJECTED
+    with pytest.raises(RuntimeError, match="S02"):
+        pipeline.assemble(pid)
+
+
+def test_restart_resets_stuck_items_and_resume_skips_done_videos(tmp_path, monkeypatch):
+    pid = _project_with_video(tmp_path, 3)
+    with store.edit(pid) as px:
+        px["shots"][1].update(status={"video": "running"}, v2_status=qa.GENERATING)
+    run = runs.start(pid, "render_videos", "生成镜头视频", {"force": True})
+    runs.mark_done(pid, "video:S01")
+    runs.mark_interrupted_all()
+    s1 = store.get(pid)["shots"][1]
+    assert s1["status"]["video"] == "stale" and s1["v2_status"] == qa.PENDING
+    seen = {}
+    monkeypatch.setattr(pipeline, "render_videos", lambda p, ids=None, *a, **k: seen.setdefault("ids", ids) and {"rendered": len(ids)})
+    c = TestClient(app)
+    r = c.post(f"/api/projects/{pid}/runs/{run['id']}/resume")
+    assert r.status_code == 200
+    for _ in range(50):
+        if "ids" in seen and not store.runtime(pid).get("running"):
+            break
+        time.sleep(0.1)
+    assert seen["ids"] == ["S02", "S03"]
+
+
+def test_run_production_records_cost_run(tmp_path):
+    from app.agents.orchestrator import Runner
+    pid = _project_with_video(tmp_path, 1)
+    with store.edit(pid) as px:
+        px["shots"][0]["v2_status"] = qa.PASSED
+    Runner(pid).run_production(from_step="assemble")
+    cost_runs = store.get(pid).get("cost", {}).get("runs") or []
+    assert len(cost_runs) == 1 and cost_runs[0]["label"] == "一键成片" and cost_runs[0]["status"] == "finished"

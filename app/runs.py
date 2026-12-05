@@ -135,22 +135,50 @@ def list_runs(pid: str, limit: int = 20) -> list[dict]:
 
 
 def mark_interrupted_all() -> list[tuple[str, str]]:
-    """At start-up: runs still marked running belonged to a process that is gone."""
+    """At start-up: runs still marked running belonged to a process that is gone.
+    Also clear any anchor/shot statuses left stuck in 'running'/'Generating'/'Checking'."""
+    from . import qa
     hit = []
     for pdir in store.PROJECTS_DIR.glob("*"):
         rd = pdir / "runs"
-        if not rd.is_dir():
-            continue
-        for f in rd.glob("*.json"):
+        if rd.is_dir():
+            for f in rd.glob("*.json"):
+                try:
+                    run = json.loads(f.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if run.get("status") == ACTIVE:
+                    run.update(status=INTERRUPTED, ended=time.time(), error="服务重启时该运行仍在进行，已中断，可继续")
+                    f.write_text(json.dumps(run, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+                    hit.append((pdir.name, run["id"]))
+        if (pdir / "project.json").exists():
             try:
-                run = json.loads(f.read_text(encoding="utf-8"))
+                reset_stuck_items(pdir.name, qa)
             except Exception:
                 continue
-            if run.get("status") == ACTIVE:
-                run.update(status=INTERRUPTED, ended=time.time(), error="服务重启时该运行仍在进行，已中断，可继续")
-                f.write_text(json.dumps(run, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
-                hit.append((pdir.name, run["id"]))
     return hit
+
+
+def reset_stuck_items(pid: str, qa_mod=None) -> int:
+    """Clear anchor/shot statuses left in-flight when a previous process died, so resume picks them up."""
+    if qa_mod is None:
+        from . import qa as qa_mod
+    changed = 0
+    with store.edit(pid) as px:
+        for a in px.get("anchors") or []:
+            if (a.get("status") or {}).get("image") == "running":
+                a["status"]["image"] = "stale" if a.get("image") else "pending"
+                changed += 1
+        for s in px.get("shots") or []:
+            st = s.get("status") or {}
+            for k, asset in (("keyframe", "keyframe"), ("video", "video")):
+                if st.get(k) == "running":
+                    st[k] = "stale" if s.get(asset) else "pending"
+                    changed += 1
+            if s.get("v2_status") in (qa_mod.GENERATING, qa_mod.CHECKING):
+                s["v2_status"] = qa_mod.v2_status_for(s.get("qa_video")) if s.get("qa_video") else qa_mod.PENDING
+                changed += 1
+    return changed
 
 
 # ---------------------------------------------------------------- remote tasks

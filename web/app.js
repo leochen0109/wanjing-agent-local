@@ -187,7 +187,7 @@ async function renderHome() {
       <span class="pill" id="moreSkills">更多技能 ›</span></div>
     <div class="tabs">${cats.map(c => `<button class="${c === S.homeCat ? 'on' : ''}" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}</div>
     <div class="tgrid">${skills.map((s, i) => `<div class="tcard" data-tpl="${s.id}" data-skill-id="${s.id}"><div class="cov ${s.cover ? '' : 'nocover'}">
-        ${s.cover ? `<img src="${esc(s.cover)}" alt="${esc(s.name)}封面" ${i < 3 ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" onerror="this.parentNode.classList.add('nocover');this.remove()">` : ''}
+        ${s.cover ? `<img src="${esc(s.cover)}" alt="${esc(s.cover_alt || s.name + '封面')}" ${i < 3 ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" onerror="this.parentNode.classList.add('nocover');this.remove()">` : ''}
         <span class="cname">${esc(s.name)}</span></div>
       <div class="meta"><b>${esc(s.tagline)}</b><span>例：${esc(s.example)}</span></div></div>`).join('')}</div>
     <h3 class="sec">最近项目</h3><div class="pgrid" id="recent"></div>
@@ -359,7 +359,7 @@ const TABS = [['script', '剧本'], ['anchors', '主体'], ['storyboard', '故�
 const hasSource = p => !!(p.source_project || p.v1_source_id);
 function renderTabs() {
   const p = S.proj;
-  const n = { anchors: p.anchors.length, storyboard: p.shots.length, review: p.shots.filter(x => x.v2_status === 'Needs Review').length };
+  const n = { anchors: p.anchors.length, storyboard: p.shots.length, review: p.shots.filter(x => stOf(x) === 'Needs Review').length };
   $('#ptabs').innerHTML = TABS.filter(([k]) => k !== 'ab' || hasSource(p)).map(([k, v]) => `<button data-tab="${k}" class="${S.tab === k ? 'on' : ''}">${v}${n[k] ? `<span class="n">${n[k]}</span>` : ''}</button>`).join('') +
     `<div class="right">${p.running ? '<span class="tag run">Agent 工作中</span>' : ''}</div>`;
   $$('[data-tab]').forEach(b => b.onclick = () => { S.tab = b.dataset.tab; S.userTab = true; S.panelSig = ''; renderTabs(); renderPanel(); });
@@ -527,6 +527,7 @@ function boardHTML() {
       </div>
       <div class="ops"><button class="btn sm" data-act="render_keyframes" data-ids="${s.id}" data-force="1" ${disabled()}>${s.keyframe ? '重绘首帧' : '生成首帧'}</button>
         <button class="btn sm" data-act="render_videos" data-ids="${s.id}" data-force="1" ${disabled()}>${s.video ? '重新生成视频' : '生成视频'}</button>
+        <button class="btn sm" data-x="upShotVideo" data-sid="${s.id}" ${disabled()}>上传视频</button>
         <button class="btn sm" data-act="synth" data-ids="${s.id}" data-force="1" ${disabled()} ${s.dialogue || s.narration ? '' : 'hidden'}>配音</button>
         <button class="btn sm ghost" data-x="addShot" data-sid="${s.id}">＋ 插入</button>
         <button class="btn sm ghost danger" data-x="delShot" data-sid="${s.id}">删除</button></div></div>`;
@@ -617,8 +618,8 @@ function overviewHTML() {
 }
 function candidatesHTML(s) {
   const atts = (s.attempts_video || []).filter(a => a.path);
-  if (atts.length < 2) return '';
-  return `<details class="cands"><summary>候选 ${atts.length} 个</summary><div class="clist">${atts.map(a => { const q = a.qa || {}; const use = a.path === s.video; return `<div class="citem ${use ? 'on' : ''}">
+  if (!atts.length) return '';
+  return `<details class="cands"><summary>查看全部候选（${atts.length} 个）</summary><div class="clist">${atts.map(a => { const q = a.qa || {}; const use = a.path === s.video; return `<div class="citem ${use ? 'on' : ''}">
       <video src="${F(a.path)}" controls preload="none" ${a.keyframe ? `poster="${F(a.keyframe)}"` : ''}></video>
       <span>#${a.attempt} ${esc(a.source || '')} · ${q.total_score != null ? Math.round(q.total_score) + ' 分' : '未评分'}${(q.l1_failures || []).length ? ' · 检查未通过' : (q.flags || []).length ? ' · 有提示' : ''}${a.human === 'approved' ? ' · 人工通过' : a.human === 'rejected' ? ' · 人工判失败' : ''}</span>
       ${use ? '<span class="tag ok">当前使用</span>' : `<button class="btn sm" data-x="useCand" data-sid="${s.id}" data-att="${a.attempt}" ${disabled()}>设为当前</button>`}</div>`; }).join('')}</div></details>`;
@@ -727,6 +728,12 @@ function bindPanel() {
       if (x === 'delAnchor') { if (confirm('删除这个主体？')) { await api('DELETE', `/api/projects/${pid}/anchors/${t.dataset.aid}`); poll(); } return; }
       if (x === 'importLib') return importLibDialog();
       if (x === 'addShot') { await api('POST', `/api/projects/${pid}/shots`, { after: t.dataset.sid, action: '新镜头：描述画面' }); return poll(); }
+      if (x === 'upShotVideo') {
+        const [f] = await pickFiles('video/*', false); if (!f) return;
+        const fd = new FormData(); fd.append('file', f);
+        await api('POST', `/api/projects/${pid}/shots/${t.dataset.sid}/video`, fd, true);
+        toast(`${t.dataset.sid} 已替换为上传视频`); return poll();
+      }
       if (x === 'delShot') { if (confirm(`删除镜头 ${t.dataset.sid}？`)) { await api('DELETE', `/api/projects/${pid}/shots/${t.dataset.sid}`); poll(); } return; }
       if (x === 'bgm') { const [f] = await pickFiles('audio/*', false); if (!f) return; const fd = new FormData(); fd.append('file', f); await api('POST', `/api/projects/${pid}/bgm`, fd, true); toast('配乐已设置，重新合成后生效'); return poll(); }
       if (x === 'bgmDel') { await api('DELETE', `/api/projects/${pid}/bgm`); return poll(); }

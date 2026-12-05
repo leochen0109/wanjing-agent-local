@@ -1,6 +1,7 @@
 """FastAPI server: REST API + static web UI.  Run:  python run.py  →  http://127.0.0.1:8765"""
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import os
 import threading
 import time
@@ -18,13 +19,10 @@ from .tools import covers as covers_tool
 from .tools import model_compare
 
 WEB = Path(__file__).resolve().parent.parent / "web"
-app = FastAPI(title="万镜 Agent · 本地版")
-app.mount("/static", StaticFiles(directory=WEB), name="static")
 STARTED = time.time()
 SERVICE = {"stop_requested": False}
 
 
-@app.on_event("startup")
 def _startup():
     """Spec §10.1: runs left over from a previous process are marked interrupted; tasks it had
     submitted are recovered; old status names are migrated; known-bad model names are reported."""
@@ -40,6 +38,16 @@ def _startup():
         runs.recover_all_async()
     SERVICE["startup"] = {"interrupted_runs": interrupted, "migrated_statuses": migrated,
                           "model_warnings": settings.model_warnings()}
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    _startup()
+    yield
+
+
+app = FastAPI(title="万镜 Agent · 本地版", lifespan=_lifespan)
+app.mount("/static", StaticFiles(directory=WEB), name="static")
 
 
 def _p(pid: str) -> dict:
@@ -79,7 +87,8 @@ def lib_file(name: str):
 # ------------------------------------------------------------------ meta & settings
 @app.get("/api/meta")
 def meta():
-    skills = [{**x, "cover": covers_tool.cover_url(x["id"])} for x in sk.SKILLS]
+    skills = [{**x, "cover": covers_tool.cover_url(x["id"]), "cover_alt": f"{x['name']} — {x['tagline']}"}
+              for x in sk.SKILLS]
     return {"skills": skills, "styles": sk.styles(), "voices": VOICES, "settings": settings.public_view()}
 
 
@@ -354,11 +363,11 @@ def _capped(pid: str, label: str, kwargs: dict, fn):
 
 ACTIONS = {
     "design_anchors": ("主体设计师 · 提取锚点", lambda r, **k: r.design_anchors(k.get("instruction", ""))),
-    "render_anchors": ("美术 · 生成主体设定图", lambda r, **k: r.render_anchor_images(k.get("ids"), k.get("force", False))),
+    "render_anchors": ("美术 · 生成主体设定图", lambda r, **k: _capped(r.pid, "生成主体设定图", k, lambda: r.render_anchor_images(k.get("ids"), k.get("force", False)))),
     "plan_storyboard": ("导演 · 规划分镜", lambda r, **k: r.plan_storyboard(k.get("instruction", ""))),
-    "render_keyframes": ("摄影 · 生成分镜首帧", lambda r, **k: r.render_keyframes(k.get("ids"), k.get("force", False))),
+    "render_keyframes": ("摄影 · 生成分镜首帧", lambda r, **k: _capped(r.pid, "生成分镜首帧", k, lambda: r.render_keyframes(k.get("ids"), k.get("force", False)))),
     "synth": ("配音师 · 合成配音", lambda r, **k: r.synthesize_voice(k.get("ids"), k.get("force", False))),
-    "render_videos": ("摄影 · 生成镜头视频", lambda r, **k: r.render_shot_videos(k.get("ids"), k.get("force", False), k.get("mode"))),
+    "render_videos": ("摄影 · 生成镜头视频", lambda r, **k: _capped(r.pid, "生成镜头视频", k, lambda: r.render_shot_videos(k.get("ids"), k.get("force", False), k.get("mode")))),
     "review_shots": ("质检 · 全量分镜QA", lambda r, **k: _capped(r.pid, "全量分镜QA", k, lambda: pipeline.review_all_shots(r.pid, k.get("ids"), progress=r.progress))),
     "remediate_shot": ("质检 · 修复单个分镜", lambda r, **k: _capped(r.pid, f"修复 {k['shot_id']}", k, lambda: pipeline.remediate_shot(r.pid, k["shot_id"], num_candidates=int(k.get("candidates", 1))))),
     "rescore_shot": ("质检 · 按新规则复评候选", lambda r, **k: _capped(r.pid, f"复评 {k['shot_id']}", k, lambda: pipeline.rescore_shot(r.pid, k["shot_id"]))),
@@ -398,16 +407,28 @@ def resume_run(pid: str, run_id: str):
     if kind not in ACTIONS:
         raise HTTPException(400, "这类运行不能自动继续，请重新发起")
     kwargs = dict(run.get("params") or {})
-    if kind == "review_shots":          # only the shots not finished last time
-        done = {i.split(":", 1)[1] for i in run.get("done_items") or [] if i.startswith("review:")}
-        ids = kwargs.get("ids") or [x["id"] for x in store.get(pid)["shots"]]
+    _item_prefix = {"review_shots": ("review:", "shots"), "render_videos": ("video:", "shots"),
+                    "render_keyframes": ("keyframe:", "shots"), "render_anchors": ("anchor:", "anchors")}
+    if kind in _item_prefix:            # only the items not finished last time
+        pfx, col = _item_prefix[kind]
+        done = {i.split(":", 1)[1] for i in run.get("done_items") or [] if i.startswith(pfx)}
+        ids = kwargs.get("ids") or [x["id"] for x in store.get(pid)[col]]
         kwargs["ids"] = [i for i in ids if i not in done]
         if not kwargs["ids"]:
-            runs.finish(pid, run_id, runs.DONE, result={"note": "全部镜头已完成"})
+            runs.finish(pid, run_id, runs.DONE, result={"note": "全部项目已完成"})
             return {"ok": True, "nothing_left": True}
     label, fn = ACTIONS[kind]
     return _busy(orch.run_action(pid, f"{label}（继续）", lambda r: fn(r, **kwargs), kind=kind, params=kwargs,
                                  resume_of=run_id))
+
+
+@app.post("/api/projects/{pid}/shots/{sid}/video")
+async def upload_shot_video(pid: str, sid: str, file: UploadFile = File(...)):
+    _p(pid)
+    try:
+        return pipeline.upload_shot_video(pid, sid, file.filename or "clip.mp4", await file.read())
+    except KeyError:
+        raise HTTPException(404, "分镜不存在")
 
 
 @app.post("/api/projects/{pid}/shots/{sid}/use_candidate")
