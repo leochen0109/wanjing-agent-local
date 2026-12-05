@@ -453,7 +453,7 @@ class DashScope:
     def tts(self, text: str, out: str | Path, voice: str = "Cherry", model: str | None = None,
             instructions: str = "") -> Path:
         model = model or self.s.get("tts_model", "qwen3-tts-flash")
-        if instructions and "instruct" not in model:
+        if instructions and "instruct" not in model and "qwen3-tts-instruct-flash" not in settings.probed_unavailable():
             model_used = "qwen3-tts-instruct-flash"
         else:
             model_used = model

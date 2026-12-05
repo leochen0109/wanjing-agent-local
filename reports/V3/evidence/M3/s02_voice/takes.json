@@ -1,0 +1,98 @@
+[
+ {
+  "file": "v0_0.wav",
+  "tts_text": "小禾……灯……",
+  "heard": "小河灯。",
+  "sim_to_tts_text": 1.0,
+  "sim_to_script": 1.0,
+  "sec": 3.2
+ },
+ {
+  "file": "v0_1.wav",
+  "tts_text": "小禾……灯……",
+  "heard": "小何灯。",
+  "sim_to_tts_text": 1.0,
+  "sim_to_script": 1.0,
+  "sec": 2.16
+ },
+ {
+  "file": "v0_2.wav",
+  "tts_text": "小禾……灯……",
+  "heard": "小荷灯。",
+  "sim_to_tts_text": 1.0,
+  "sim_to_script": 1.0,
+  "sec": 3.84
+ },
+ {
+  "file": "v1_0.wav",
+  "tts_text": "小禾，灯。",
+  "heard": "小河灯。",
+  "sim_to_tts_text": 1.0,
+  "sim_to_script": 1.0,
+  "sec": 2.0
+ },
+ {
+  "file": "v1_1.wav",
+  "tts_text": "小禾，灯。",
+  "heard": "小何，灯。",
+  "sim_to_tts_text": 1.0,
+  "sim_to_script": 1.0,
+  "sec": 3.04
+ },
+ {
+  "file": "v1_2.wav",
+  "tts_text": "小禾，灯。",
+  "heard": "小何当。",
+  "sim_to_tts_text": 0.667,
+  "sim_to_script": 0.667,
+  "sec": 2.24
+ },
+ {
+  "file": "v2_0.wav",
+  "tts_text": "小禾！灯……",
+  "heard": "小荷，灯。",
+  "sim_to_tts_text": 1.0,
+  "sim_to_script": 1.0,
+  "sec": 2.56
+ },
+ {
+  "file": "v2_1.wav",
+  "tts_text": "小禾！灯……",
+  "heard": "小河当。",
+  "sim_to_tts_text": 0.667,
+  "sim_to_script": 0.667,
+  "sec": 3.84
+ },
+ {
+  "file": "v2_2.wav",
+  "tts_text": "小禾！灯……",
+  "heard": "小荷，灯。",
+  "sim_to_tts_text": 1.0,
+  "sim_to_script": 1.0,
+  "sec": 2.32
+ },
+ {
+  "file": "v3_0.wav",
+  "tts_text": "小禾啊……灯……",
+  "heard": "小河啊，灯。",
+  "sim_to_tts_text": 1.0,
+  "sim_to_script": 0.857,
+  "sec": 6.96
+ },
+ {
+  "file": "v3_1.wav",
+  "tts_text": "小禾啊……灯……",
+  "heard": "小何，等啊。",
+  "sim_to_tts_text": 0.75,
+  "sim_to_script": 0.571,
+  "sec": 3.36
+ },
+ {
+  "file": "v3_2.wav",
+  "tts_text": "小禾啊……灯……",
+  "heard": "小何啊，等。",
+  "sim_to_tts_text": 0.75,
+  "sim_to_script": 0.571,
+  "sec": 2.56
+ }
+]

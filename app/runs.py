@@ -165,6 +165,11 @@ def reset_stuck_items(pid: str, qa_mod=None) -> int:
         from . import qa as qa_mod
     changed = 0
     with store.edit(pid) as px:
+        for msg in px.get("chat") or []:
+            if msg.get("role") == "tool" and msg.get("status") == "running":
+                msg["status"] = "failed"
+                msg["result"] = {"error": "服务重启时中断"}
+                changed += 1
         for a in px.get("anchors") or []:
             if (a.get("status") or {}).get("image") == "running":
                 a["status"]["image"] = "stale" if a.get("image") else "pending"

@@ -91,22 +91,25 @@ def summarize(labels: list[dict] | None = None) -> dict:
                   "precision": prec, "recall": rec_,
                   "may_autofail": bool(n_pred >= GATE_MIN_LABELS and prec is not None and prec >= GATE_MIN_PRECISION)}
     # each confirming model vs people, on shots where a state contradiction was claimed
+    ordered = sorted(rows, key=lambda r: r.get("ts") or 0)
     models: dict = {}
-    for r in rows:
+    for r in ordered:
         for v in r.get("state_votes") or []:
             m = models.setdefault(v.get("model"), {"n": 0, "agree": 0})
             says_bad = v.get("verdict") == "contradiction"
             m["n"] += 1
             m["agree"] += says_bad == (r["human"] == "bad")
+            m.setdefault("trend", []).append(round(m["agree"] / m["n"], 3))
     for m in models.values():
         m["agreement"] = round(m["agree"] / m["n"], 3) if m["n"] else None
     lip_models: dict = {}
-    for r in rows:
+    for r in ordered:
         for v in r.get("lipsync_votes") or []:
             m = lip_models.setdefault(v.get("model"), {"n": 0, "agree": 0})
             says_bad = str(v.get("lip_sync") or "").lower() in ("poor", "no_mouth_motion")
             m["n"] += 1
             m["agree"] += says_bad == (r["human"] == "bad")
+            m.setdefault("trend", []).append(round(m["agree"] / m["n"], 3))
     for m in lip_models.values():
         m["agreement"] = round(m["agree"] / m["n"], 3) if m["n"] else None
     overturned = [{"pid": r["pid"], "sid": r["sid"], "attempt": r.get("attempt"), "human": r["human"],

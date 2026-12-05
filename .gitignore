@@ -11,3 +11,7 @@ __pycache__/
 APIKEY.txt
 *.key
 _run/
+
+# raw media evidence stays local
+reports/**/*.mp4
+reports/**/*.wav

@@ -355,7 +355,7 @@ function renderChat() {
 }
 
 // ------------------------------------------------------------ panel
-const TABS = [['script', '剧本'], ['anchors', '主体'], ['storyboard', '故事板'], ['review', 'QA 审核'], ['ab', 'V1/V2 对比'], ['film', '成片'], ['assets', '素材'], ['psettings', '项目设置']];
+const TABS = [['script', '剧本'], ['anchors', '主体'], ['storyboard', '故事板'], ['review', 'QA 审核'], ['ab', '新旧版对比'], ['film', '成片'], ['assets', '素材'], ['psettings', '项目设置']];
 const hasSource = p => !!(p.source_project || p.v1_source_id);
 function renderTabs() {
   const p = S.proj;
@@ -641,7 +641,7 @@ async function loadAB() {
   const sm = d.summary;
   const drafts = S.abDraft || {};
   box.innerHTML = `<div class="toolbar" id="abToolbar"><span class="stat">与来源项目 ${esc(d.source_project)} 逐镜盲选：左右顺序随机，不显示版本。已完成 ${sm.answered}/${sm.total}</span>
-      ${sm.complete ? `<span class="tag ${sm.target_met ? 'ok' : 'warn'}">V2 更好 ${sm.v2_better} · 差不多 ${sm.same} · V1 更好 ${sm.v1_better}</span>` : ''}</div>
+      ${sm.complete ? `<span class="tag ${sm.target_met ? 'ok' : 'warn'}">新版更好 ${sm.v2_better} · 差不多 ${sm.same} · 旧版更好 ${sm.v1_better}</span>` : ''}</div>
     ${d.items.map(it => `<div class="abrow" data-abrow="${it.sid}"><div class="abh"><b>${it.sid}</b><span class="stat">${esc(it.narration || it.action || '')}</span><span class="tag abtag" ${it.choice ? '' : 'hidden'}>${it.choice ? '已选：' + ({ left: '左更好', right: '右更好', same: '差不多' }[it.choice]) : ''}</span></div>
       <div class="abpair"><video src="${esc(it.left)}" controls preload="metadata"></video><video src="${esc(it.right)}" controls preload="metadata"></video></div>
       <div class="ops"><button class="btn sm ${it.choice === 'left' ? 'pri' : ''}" data-x="abPick" data-c="left" data-sid="${it.sid}">左更好</button>
@@ -775,7 +775,7 @@ function bindPanel() {
         const tb = $('#abToolbar'); const sm = r.summary;
         if (tb && sm) {
           tb.innerHTML = `<span class="stat">与来源项目 ${esc(S.proj.source_project || S.proj.v1_source_id || '')} 逐镜盲选：左右顺序随机，不显示版本。已完成 ${sm.answered}/${sm.total}</span>
-            ${sm.complete ? `<span class="tag ${sm.target_met ? 'ok' : 'warn'}">V2 更好 ${sm.v2_better} · 差不多 ${sm.same} · V1 更好 ${sm.v1_better}</span>` : ''}`;
+            ${sm.complete ? `<span class="tag ${sm.target_met ? 'ok' : 'warn'}">新版更好 ${sm.v2_better} · 差不多 ${sm.same} · 旧版更好 ${sm.v1_better}</span>` : ''}`;
         }
         return toast(sm.complete ? '全部镜头已对比，结果已导出' : `${sid} 已记录`);
       }
@@ -992,6 +992,8 @@ async function loadProbe() {
 }
 async function loadModelCompare() {
   const box = $('#mcBox'); if (!box) return;
+  clearTimeout(S.mcTimer);
+  if ($$('video', box).some(v => !v.paused)) { S.mcTimer = setTimeout(loadModelCompare, 3000); return; }
   const d = await api('GET', '/api/model_compare');
   const r = d.latest; const j = d.job;
   const projs = await api('GET', '/api/projects');
@@ -1005,16 +1007,17 @@ async function loadModelCompare() {
         <div class="abpair">${it.left ? `<video src="${esc(it.left)}" controls preload="metadata"></video>` : '<div class="ph">生成失败</div>'}${it.right ? `<video src="${esc(it.right)}" controls preload="metadata"></video>` : '<div class="ph">生成失败</div>'}</div>
         <div class="ops">${['left', 'same', 'right'].map(c => `<button class="btn sm ${it.choice === c ? 'pri' : ''}" data-v2="mcPick" data-run="${r.run_id}" data-type="${it.type}" data-c="${c}">${{ left: '左更好', same: '差不多', right: '右更好' }[c]}</button>`).join('')}</div></div>`).join('')}
       ${r.revealed ? `<p>揭晓：${r.revealed.map(x => `${x.type} 左=${esc(x.left_model)}`).join('；')}</p><button class="btn" data-v2="mcApply" data-run="${r.run_id}">按选择设置路由</button>` : ''}` : '<p>还没有对比结果。</p>'}`;
-  if (j.running) setTimeout(loadModelCompare, 8000);
+  if (j.running) S.mcTimer = setTimeout(loadModelCompare, 8000);
 }
 async function loadCalibration() {
   const box = $('#calBox'); if (!box) return;
   const d = await api('GET', '/api/calibration');
   const rows = Object.entries(d.by_check);
+  const trend = v => (v.trend || []).length > 1 ? `，趋势 ${v.trend.slice(-8).map(x => Math.round(x * 100) + '%').join(' → ')}` : '';
   box.innerHTML = `<p>人工标注 ${d.labels} 条。某类模型检查在至少 ${d.gate.min_labels} 条上精确率 ≥ ${d.gate.min_precision} 才能单独判失败。</p>
     ${rows.length ? `<table class="tbl"><tr><th>检查</th><th>提示数</th><th>精确率</th><th>召回率</th><th>可自动判失败</th></tr>${rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${v.flagged}</td><td>${v.precision ?? '—'}</td><td>${v.recall ?? '—'}</td><td>${v.may_autofail ? '是' : '否'}</td></tr>`).join('')}</table>` : ''}
-    ${Object.entries(d.state_models || {}).map(([m, v]) => `<p>状态复核 ${esc(m)} 与人工一致率 ${v.agreement ?? '—'}（${v.n} 条）</p>`).join('')}
-    ${Object.entries(d.lipsync_models || {}).map(([m, v]) => `<p>口型评委 ${esc(m)} 与人工一致率 ${v.agreement ?? '—'}（${v.n} 条）</p>`).join('')}`;
+    ${Object.entries(d.state_models || {}).map(([m, v]) => `<p>状态复核 ${esc(m)} 与人工一致率 ${v.agreement ?? '—'}（${v.n} 条）${trend(v)}</p>`).join('')}
+    ${Object.entries(d.lipsync_models || {}).map(([m, v]) => `<p>口型评委 ${esc(m)} 与人工一致率 ${v.agreement ?? '—'}（${v.n} 条）${trend(v)}</p>`).join('')}`;
 }
 async function v2toolsClick(e) {
   const t = e.target.closest('[data-v2],[data-zoom]'); if (!t) return;
@@ -1038,6 +1041,34 @@ async function v2toolsClick(e) {
     if (a === 'mcApply') { const r = await api('POST', `/api/model_compare/${t.dataset.run}/apply`); toast('路由：' + JSON.stringify(r.routes)); return loadModelCompare(); }
   } catch (err) { toast(err.message); }
 }
+
+// V3 §5.2: keyboard shortcuts in QA review (Space = play/pause, 1/2/3 = pick candidate, Enter = next shot).
+// Enter keeps the typed draft and moves on; it never records a verdict.
+document.addEventListener('focusin', e => { const c = e.target.closest?.('[data-rcard]'); if (c) S.revActive = c.dataset.rcard; });
+document.addEventListener('pointerdown', e => { const c = e.target.closest?.('[data-rcard]'); if (c) S.revActive = c.dataset.rcard; });
+document.addEventListener('keydown', e => {
+  if (!S.pid || S.tab !== 'review' || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+  const el = document.activeElement || {};
+  const typing = (el.tagName === 'INPUT' && el.type !== 'radio') || ['TEXTAREA', 'SELECT'].includes(el.tagName);
+  const cards = $$('[data-rcard]');
+  const card = cards.find(c => c.dataset.rcard === S.revActive) || cards[0];
+  if (!card) return;
+  if (e.key === 'Enter' && (el.dataset?.rf || !['BUTTON', 'A', 'INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName))) {
+    e.preventDefault();
+    const next = cards.slice(cards.indexOf(card) + 1).find(c => $('.rform', c)) || cards[cards.indexOf(card) + 1];
+    if (!next) return;
+    S.revActive = next.dataset.rcard;
+    next.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    $('[data-rf="reason"]', next)?.focus({ preventScroll: true });
+  } else if (!typing && e.key === ' ') {
+    e.preventDefault();
+    const v = $('.rcand.on video', card) || $('video', card);
+    if (v) v.paused ? v.play().catch(() => {}) : v.pause();
+  } else if (!typing && ['1', '2', '3'].includes(e.key)) {
+    const radio = $$('input[data-rsel]', card)[+e.key - 1];
+    if (radio) { e.preventDefault(); radio.click(); $$('.rcand', card).forEach(x => x.classList.toggle('on', x.contains(radio))); }
+  }
+});
 
 // V3 §5.2: keyboard shortcuts for Blind A/B (1/2/3 = Left/Same/Right, Space = play/pause pair)
 document.addEventListener('keydown', e => {

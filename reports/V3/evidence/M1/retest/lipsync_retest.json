@@ -1,0 +1,92 @@
+{
+ "model": "wan3.0-video-prime",
+ "lipsync_model": "videoretalk",
+ "shots": {
+  "S10": {
+   "dialogue": "我按您教的拧的。",
+   "reference_audio": {
+    "ok": false,
+    "error": "任务失败 InvalidParameter: first_frame cannot be combined with other media types except last_frame",
+    "elapsed_s": 11.1
+   },
+   "post_lipsync": {
+    "file": "S10_post_lipsync.mp4",
+    "video_s": 4.0,
+    "speech": {
+     "evaluated": true,
+     "similarity": 1.0,
+     "heard": "我按您教的拧的。",
+     "expected": "我按您教的拧的。",
+     "model": "qwen-audio-3.1-asr-flash"
+    },
+    "lipsync": {
+     "lip_sync": "Pass",
+     "votes": [
+      {
+       "speaker_visible": true,
+       "mouth_moves_while_speaking": true,
+       "lip_sync": "good",
+       "evidence": "视频画面中，小女孩的面部清晰可见。在音频播放“我按您教的拧的”这句台词时，可以观察到她的嘴部有明显的开合动作，且口型变化与所听到的语音内容基本吻合，表现出良好的同步性。",
+       "model": "qwen3.5-omni-plus"
+      },
+      {
+       "speaker_visible": true,
+       "mouth_moves_while_speaking": true,
+       "lip_sync": "good",
+       "evidence": "画面中穿黄色雨衣的小女孩正脸朝向镜头，白发老人背对镜头。音频台词「我按您教的拧的」语气稚嫩，符合女孩身份；在0-3秒内可见女孩嘴唇随台词开合（如2秒、3秒处张口说话、露出牙齿），口型节奏与语音同步，因此判断说话者为女孩且口型匹配良好。",
+       "model": "qwen3.8-omni-flash"
+      }
+     ],
+     "method": "two_omni_judges_video_with_audio"
+    },
+    "raw_s": 2.96,
+    "source_s": 4.0,
+    "ok": true,
+    "elapsed_s": 94.5
+   }
+  },
+  "S02": {
+   "dialogue": "小禾……灯……",
+   "reference_audio": {
+    "ok": false,
+    "error": "任务失败 InvalidParameter: first_frame cannot be combined with other media types except last_frame",
+    "elapsed_s": 11.8
+   },
+   "post_lipsync": {
+    "file": "S02_post_lipsync.mp4",
+    "video_s": 4.0,
+    "speech": {
+     "evaluated": true,
+     "similarity": 0.0,
+     "heard": "想喝，等。",
+     "expected": "小禾……灯……",
+     "model": "qwen-audio-3.1-asr-flash"
+    },
+    "lipsync": {
+     "lip_sync": "Pass",
+     "votes": [
+      {
+       "speaker_visible": true,
+       "mouth_moves_while_speaking": true,
+       "lip_sync": "good",
+       "evidence": "视频中的老年男性角色在说出“小禾……灯……”时，其嘴部有明显的开合动作。特别是在说“灯”这个词时，他的嘴巴张开幅度较大，与发音的口型相符，视听同步性良好。",
+       "model": "qwen3.5-omni-plus"
+      },
+      {
+       "speaker_visible": true,
+       "mouth_moves_while_speaking": true,
+       "lip_sync": "good",
+       "evidence": "画面中白发白须的老人坐在生锈的旋转楼梯上，先捂着胸口低头，随后抬头望向镜头方向，嘴唇随台词明显张合：前半段'小禾'时他微微启唇，停顿后说'灯'时口型再次张开，与音频中虚弱、断续的男声节奏一致；楼梯下方亮着的手电也正对应'灯'的内容，口型与台词同步良好。",
+       "model": "qwen3.8-omni-flash"
+      }
+     ],
+     "method": "two_omni_judges_video_with_audio"
+    },
+    "raw_s": 2.96,
+    "source_s": 4.0,
+    "ok": true,
+    "elapsed_s": 187.2
+   }
+  }
+ }
+}

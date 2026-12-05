@@ -114,10 +114,14 @@ class Media:
             strat = resolve_dialogue_strategy(shot, self.s) if (shot and audio is not None) else ""
             if strat == "tts_drive" and model is None:
                 model = "wan2.7-i2v"
-            use_post_lip = strat == "post_lipsync" and audio is not None and last_image is None
-            drive_audio = None if use_post_lip else audio
-
             primary = model or self.s.get("video_model", "wan3.0-video")
+            # Wan 3.0 rejects any audio next to a first frame, so "drive" means post lip-sync there.
+            use_post_lip = audio is not None and last_image is None and (
+                strat == "post_lipsync" or (strat == "wan3_drive" and primary.startswith("wan3")))
+            drive_audio = None if use_post_lip else audio
+            if use_post_lip:   # without the audio, "开口说话" can make the model burn made-up captions into the picture
+                prompt = f"{prompt} 画面中不出现任何字幕、文字或水印。"
+
             self._tl.key = runs.request_key(kind="video", mode=mode, model=primary, prompt=prompt, image=image,
                                             last_image=last_image, audio=drive_audio, duration=duration, aspect=aspect,
                                             post_lip=use_post_lip)
@@ -168,10 +172,15 @@ class Media:
                     raise
             if use_post_lip and audio is not None:
                 try:
-                    p = self.post_lipsync(p, audio, out)
+                    synced = self.post_lipsync(p, audio, out)
+                    p = media.restore_length(synced, p, out)
                     base_out.unlink(missing_ok=True)
-                except Exception:
-                    shutil.move(str(p), str(out))
+                except Cancelled:
+                    raise
+                except Exception as e:  # keep the paid clip with its voice line, and let QA fail it
+                    media.mux_audio(p, audio, out)
+                    media.lipsync_failure_marker(out).write_text(str(e)[:300], encoding="utf-8")
+                    Path(p).unlink(missing_ok=True)
                     p = out
             return p, True
         if image is None:
@@ -233,6 +242,27 @@ def resolve_dialogue_strategy(shot: dict | None, s: dict | None = None) -> str:
     if strat in ("wan3_drive", "wan3_native", "post_lipsync", "tts_drive", "overlay"):
         return strat
     return "wan3_drive"
+
+
+def dialogue_input(shot: dict, s: dict, mode: str = "i2v", end_kf=None) -> tuple[bool, str, bool]:
+    """How a dialogue shot gets its voice: (send the TTS audio to the video step, text to add to the
+    prompt, clip already carries the voice). Wide / turned-away shots stay overlay, mixed in at assembly."""
+    if not shot.get("dialogue"):
+        return False, "", False
+    strat = resolve_dialogue_strategy(shot, s)
+    if strat in ("wan3_drive", "tts_drive", "post_lipsync") and shot.get("audio") and mode == "i2v" and not end_kf:
+        return True, "", True
+    if strat == "wan3_native":
+        return False, f" 【{shot.get('speaker','')}】说：“{shot['dialogue']}”", True
+    return False, "", False
+
+
+def needs_new_voice(qa_res: dict, shot: dict, s: dict) -> bool:
+    """A mismatch in a TTS line cannot be fixed by rendering the picture again."""
+    kinds = ["旁白语音与剧本不符"]
+    if resolve_dialogue_strategy(shot, s) != "wan3_native":     # native dialogue is voiced by the video model
+        kinds.append("台词语音与剧本不符")
+    return any(r.startswith(tuple(kinds)) for r in qa_res.get("l1_failures") or [])
 
 
 def physics_negative(shot: dict, base_neg: str = "") -> str:
@@ -791,13 +821,10 @@ def render_videos(pid: str, ids: list[str] | None = None, force: bool = False, p
                 prompt = "；".join(f"图{i}是【{a['name']}】" for i, a in enumerate(valid_anchors, 1)) + "。" + prompt
             audio = None
             has_voice = False
-            if shot_now.get("dialogue"):
-                if drive == "tts_drive" and shot_now.get("audio") and mode == "i2v" and not end_kf:
-                    audio = store.abspath(pid, shot_now["audio"])
-                    has_voice = True
-                elif drive == "native":
-                    prompt += f" 【{shot_now.get('speaker','')}】说：“{shot_now['dialogue']}”"
-                    has_voice = True
+            use_audio, line_prompt, has_voice = dialogue_input(shot_now, m.s, mode, end_kf)
+            prompt += line_prompt
+            if use_audio:
+                audio = store.abspath(pid, shot_now["audio"])
             dur = shot_now["duration"]
             out = pdir / "videos" / f"{shot['id']}_{int(time.time()*1000)}.mp4"
             if audio is not None:
@@ -853,14 +880,10 @@ def render_videos(pid: str, ids: list[str] | None = None, force: bool = False, p
 
             audio = None
             has_voice = False
-            if shot_now.get("dialogue"):
-                d_strat = resolve_dialogue_strategy(shot_now, m.s)
-                if d_strat in ("wan3_drive", "tts_drive", "post_lipsync") and shot_now.get("audio") and mode == "i2v" and not cur_end_kf:
-                    audio = store.abspath(pid, shot_now["audio"])
-                    has_voice = True
-                elif d_strat == "wan3_native":
-                    prompt += f" 【{shot_now.get('speaker','')}】说：“{shot_now['dialogue']}”"
-                    has_voice = True
+            use_audio, line_prompt, has_voice = dialogue_input(shot_now, m.s, mode, cur_end_kf)
+            prompt += line_prompt
+            if use_audio:
+                audio = store.abspath(pid, shot_now["audio"])
 
             dur = shot_now["duration"]
             if audio is not None:
@@ -939,7 +962,7 @@ def render_videos(pid: str, ids: list[str] | None = None, force: bool = False, p
                     sx["history_video"].append(rel_vid)
                 sx["attempts_video"] = attempts
 
-            if qa_res.get("passed") or budget_stopped:
+            if qa_res.get("passed") or budget_stopped or needs_new_voice(qa_res, shot_now, m.s):
                 break
 
             if try_idx < max_tries:
@@ -1206,9 +1229,9 @@ def remediate_shot(pid: str, sid: str, *, num_candidates: int = 1, max_retries: 
 
             audio = None
             has_voice = False
-            if shot_now.get("dialogue") and drive == "tts_drive" and shot_now.get("audio") and not cur_end_kf:
+            use_audio, line_prompt, has_voice = dialogue_input(shot_now, m.s, "i2v", cur_end_kf)
+            if use_audio:
                 audio = store.abspath(pid, shot_now["audio"])
-                has_voice = True
 
             dur = shot_now["duration"]
             if audio is not None:
@@ -1218,7 +1241,7 @@ def remediate_shot(pid: str, sid: str, *, num_candidates: int = 1, max_retries: 
                                         min_sec=max(3.0, min(dur, alen + 0.5)))
 
             vid_out = pdir / "videos" / f"{sid}_v2c{run_idx}_{int(time.time()*1000)}.mp4"
-            full_vid_p = cur_vid_p + f" 镜头运动：{shot_now.get('movement', '固定')}。"
+            full_vid_p = cur_vid_p + f" 镜头运动：{shot_now.get('movement', '固定')}。" + line_prompt
             vmode = "kf2v" if (cur_end_kf and plan.get("video_mode") == "kf2v") else "i2v"
             vpath, real = m.video(
                 full_vid_p, vid_out, mode=vmode, image=cur_kf, last_image=cur_end_kf, refs=refs,
@@ -1255,6 +1278,8 @@ def remediate_shot(pid: str, sid: str, *, num_candidates: int = 1, max_retries: 
                 sx.setdefault("history_video", []).append(rec["path"])
                 sx["attempts_video"] = attempts
 
+            if needs_new_voice(qa_res, shot_now, m.s):
+                break
             # In single-target retry mode (num_candidates == 1), stop early once QA passes; else keep going up to max_tries
             if num_candidates == 1:
                 if qa_res.get("passed"):
@@ -1321,9 +1346,9 @@ def _continue_retries(pid: str, sid: str, attempts: list[dict], remaining: int) 
 
             audio = None
             has_voice = False
-            if shot_now.get("dialogue") and drive == "tts_drive" and shot_now.get("audio") and not cur_end_kf:
+            use_audio, line_prompt, has_voice = dialogue_input(shot_now, m.s, "i2v", cur_end_kf)
+            if use_audio:
                 audio = store.abspath(pid, shot_now["audio"])
-                has_voice = True
 
             dur = shot_now["duration"]
             if audio is not None:
@@ -1335,7 +1360,7 @@ def _continue_retries(pid: str, sid: str, attempts: list[dict], remaining: int) 
             vid_out = pdir / "videos" / f"{sid}_v2r{step_idx}_{int(time.time()*1000)}.mp4"
             vmode = "kf2v" if (cur_end_kf and plan.get("video_mode") == "kf2v") else "i2v"
             vpath, real = m.video(
-                cur_vid_p + f" 镜头运动：{shot_now.get('movement', '固定')}。",
+                cur_vid_p + f" 镜头运动：{shot_now.get('movement', '固定')}。" + line_prompt,
                 vid_out, mode=vmode, image=cur_kf, last_image=cur_end_kf, refs=refs,
                 audio=audio, duration=dur, aspect=aspect, negative=cur_neg, movement=shot_now.get("movement", ""),
                 shot=shot_now)
@@ -2042,6 +2067,10 @@ def clone_project_v3(src_pid: str, title: str = "", keep_keyframes: bool = True,
                 clean_s["keyframe"] = kf
                 clean_s["history"] = [kf]
                 clean_s["status"]["keyframe"] = "done"
+        if keep_keyframes and s.get("end_keyframe"):     # same first+last inputs as the source, for a fair A/B
+            ekf = _copy_asset(s["end_keyframe"])
+            if ekf:
+                clean_s["end_keyframe"] = ekf
         if keep_voices:
             for af in ("audio", "narr_audio"):
                 if s.get(af):

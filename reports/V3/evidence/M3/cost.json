@@ -1,0 +1,57 @@
+{
+ "spent_cny": 120.31,
+ "limit_cny": 150.0,
+ "calls": 207,
+ "runs": [
+  {
+   "label": "生成镜头视频",
+   "cap_cny": 80.0,
+   "start_spent": 0.24,
+   "started_at": 1796488970.4460158,
+   "ended_at": 1796490166.3738348,
+   "end_spent": 80.26,
+   "used_cny": 80.02,
+   "status": "finished"
+  },
+  {
+   "label": "生成镜头视频",
+   "cap_cny": 50.0,
+   "start_spent": 80.26,
+   "started_at": 1796490286.0908787,
+   "ended_at": 1796491327.205547,
+   "end_spent": 107.61,
+   "used_cny": 27.35,
+   "status": "finished"
+  },
+  {
+   "label": "生成镜头视频",
+   "cap_cny": 15.0,
+   "start_spent": 107.61,
+   "started_at": 1796491799.4508905,
+   "ended_at": 1796492060.8770008,
+   "end_spent": 111.13,
+   "used_cny": 3.52,
+   "status": "finished"
+  },
+  {
+   "label": "修复 S02",
+   "cap_cny": 10.0,
+   "start_spent": 111.13,
+   "started_at": 1796492260.5831442,
+   "ended_at": 1796492361.540004,
+   "end_spent": 111.35,
+   "used_cny": 0.22,
+   "status": "error"
+  },
+  {
+   "label": "修复 S02",
+   "cap_cny": 10.0,
+   "start_spent": 111.35,
+   "started_at": 1796492813.4641032,
+   "ended_at": 1796493460.5907447,
+   "end_spent": 120.31,
+   "used_cny": 8.96,
+   "status": "finished"
+  }
+ ]
+}

@@ -1,0 +1,169 @@
+{
+  "probed_at": 1796484439.2029972,
+  "models": {
+    "qwen3.7-plus": {
+      "available": true,
+      "kind": "llm",
+      "http_status": 200,
+      "elapsed_s": 4.78,
+      "llm_available": true
+    },
+    "qwen3.6-plus": {
+      "available": true,
+      "kind": "vl",
+      "http_status": 200,
+      "elapsed_s": 4.59,
+      "llm_available": true,
+      "vl_available": true
+    },
+    "qwen-max": {
+      "available": true,
+      "kind": "llm",
+      "http_status": 200,
+      "elapsed_s": 1.06,
+      "llm_available": true
+    },
+    "qwen-plus": {
+      "available": true,
+      "kind": "llm",
+      "http_status": 200,
+      "elapsed_s": 0.84,
+      "llm_available": true
+    },
+    "qwen3-vl-plus": {
+      "available": true,
+      "kind": "vl",
+      "http_status": 200,
+      "elapsed_s": 2.12,
+      "vl_available": true
+    },
+    "wan2.7-image-pro": {
+      "available": true,
+      "kind": "image",
+      "http_status": 200,
+      "policy_ok": true,
+      "elapsed_s": 0.83,
+      "detail": ": {\"request_id\":\"f678c873-4075-9e64-8bff-b5fd3a54953c\",\"output\":{\"task_id\":\"84627a0a-ed6c-4f17-8604-9625384684eb\",\"task_status\":\"PENDING\"}}",
+      "image_available": true
+    },
+    "wan2.7-image": {
+      "available": true,
+      "kind": "image",
+      "http_status": 200,
+      "policy_ok": true,
+      "elapsed_s": 0.78,
+      "detail": ": {\"request_id\":\"d437fbbe-82a3-9620-b5e2-0d663525ac4a\",\"output\":{\"task_id\":\"f8a4fb1f-ea75-4f93-9f64-1a0f7979cc0d\",\"task_status\":\"PENDING\"}}",
+      "image_available": true
+    },
+    "wan3.0-video-prime": {
+      "available": true,
+      "kind": "video",
+      "http_status": 200,
+      "policy_ok": true,
+      "elapsed_s": 1.04,
+      "detail": ": {\"output\":{\"task_id\":\"a01bf936-a857-4f4a-b110-155fcbbfd21d\",\"task_status\":\"PENDING\"},\"request_id\":\"f7f6f45c-33e2-9d06-bcdf-26a309feba01\"}",
+      "video_available": true
+    },
+    "wan3.0-video": {
+      "available": true,
+      "kind": "video",
+      "http_status": 200,
+      "policy_ok": true,
+      "elapsed_s": 1.04,
+      "detail": ": {\"output\":{\"task_id\":\"4b7207bc-885d-4198-8c81-5aae90d3738c\",\"task_status\":\"PENDING\"},\"request_id\":\"cf3b9b89-0c6a-90ad-87c2-6b9151565fd3\"}",
+      "video_available": true
+    },
+    "wan2.7-i2v": {
+      "available": true,
+      "kind": "video",
+      "http_status": 200,
+      "policy_ok": true,
+      "elapsed_s": 0.71,
+      "detail": ": {\"request_id\":\"55232bdb-8023-941e-a156-e123e6d0ff6c\",\"output\":{\"task_id\":\"293e228d-1d59-4c65-a3bf-f0e53a536ee4\",\"task_status\":\"PENDING\"}}",
+      "video_available": true
+    },
+    "wan2.7-r2v": {
+      "available": true,
+      "kind": "video",
+      "http_status": 200,
+      "policy_ok": true,
+      "elapsed_s": 0.94,
+      "detail": ": {\"request_id\":\"05a5934f-de38-9270-9601-406ef087d4c3\",\"output\":{\"task_id\":\"199a0a1d-5e1a-4b08-bc68-677cf4f1d01d\",\"task_status\":\"PENDING\"}}",
+      "video_available": true
+    },
+    "wan2.2-kf2v-flash": {
+      "available": true,
+      "kind": "video",
+      "http_status": 200,
+      "policy_ok": true,
+      "elapsed_s": 0.85,
+      "detail": ": {\"request_id\":\"35cc708a-174b-9a61-83c4-81678ab26a50\",\"output\":{\"task_id\":\"1cb4b945-ecd8-4a34-be66-40125096be1d\",\"task_status\":\"PENDING\"}}",
+      "video_available": true
+    },
+    "videoretalk": {
+      "available": true,
+      "kind": "lipsync",
+      "http_status": 200,
+      "policy_ok": true,
+      "elapsed_s": 0.92,
+      "detail": ": {\"request_id\":\"32f293d4-04b8-9b6e-a6c5-4edf8f005dfc\",\"output\":{\"task_id\":\"4875203d-8d91-4566-97cd-8535c60306fb\",\"task_status\":\"PENDING\"}}",
+      "lipsync_available": true
+    },
+    "liveportrait": {
+      "available": false,
+      "kind": "lipsync",
+      "http_status": 404,
+      "policy_ok": true,
+      "elapsed_s": 0.77,
+      "detail": "invalidparameter: Model not exist.",
+      "lipsync_available": false
+    },
+    "emo-v1": {
+      "available": false,
+      "kind": "lipsync",
+      "http_status": 404,
+      "policy_ok": true,
+      "elapsed_s": 0.74,
+      "detail": "invalidparameter: Model not exist.",
+      "lipsync_available": false
+    },
+    "qwen3-tts-instruct-flash": {
+      "available": false,
+      "kind": "tts",
+      "http_status": 404,
+      "elapsed_s": 0.44,
+      "detail": "{\"code\":\"InvalidParameter\",\"message\":\"Model not exist.\",\"request_id\":\"5ebfcf63-722e-910d-8f19-dfa413e02452\"}",
+      "tts_available": false
+    },
+    "qwen3-tts-flash": {
+      "available": true,
+      "kind": "tts",
+      "http_status": 200,
+      "elapsed_s": 0.63,
+      "tts_available": true
+    }
+  },
+  "recommended": {
+    "video_resolution": "1080P",
+    "llm_model": "qwen3.7-plus",
+    "llm_fallback_models": [
+      "qwen3.6-plus",
+      "qwen-max",
+      "qwen-plus"
+    ],
+    "vl_model": "qwen3.6-plus",
+    "vl_fallback_models": [
+      "qwen3-vl-plus"
+    ],
+    "state_confirm_models": [
+      "qwen3.6-plus",
+      "qwen3-vl-plus"
+    ],
+    "image_model": "wan2.7-image-pro",
+    "video_model": "wan3.0-video-prime",
+    "video_fallback_model": "wan3.0-video",
+    "tts_model": "qwen3-tts-flash",
+    "lipsync_model": "videoretalk"
+  },
+  "applied": true
+}

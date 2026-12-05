@@ -1,0 +1,321 @@
+[
+ {
+  "sid": "S01",
+  "status": "Needs Review",
+  "score": 64.5,
+  "model": "wan3.0-video-prime",
+  "mode": "i2v_flf",
+  "attempts": 3,
+  "attempt_models": [
+   "wan3.0-video-prime"
+  ],
+  "size": "1920x1080",
+  "v": 5.0,
+  "a": 5.061995,
+  "has_voice": false,
+  "speech": [
+   [
+    "旁白",
+    1.0,
+    "那晚风很大，爷爷的灯塔熄了。"
+   ]
+  ],
+  "lip": "N/A",
+  "lipd": "Not Evaluated",
+  "sidecar_fail": false,
+  "issues": [
+   "末尾帧（图6）未实现‘陷入纯粹黑暗’的剧本要求，画面依然清晰可见。",
+   "灯塔熄灭后，环境亮度未急剧下降，与‘灯室瞬间陷入漆黑’的描述不符。"
+  ]
+ },
+ {
+  "sid": "S02",
+  "status": "Failed",
+  "score": 59.0,
+  "model": "wan3.0-video-prime",
+  "mode": "i2v",
+  "attempts": 6,
+  "attempt_models": [
+   "wan3.0-video-prime"
+  ],
+  "size": "1920x1080",
+  "v": 4.0,
+  "a": 4.04,
+  "has_voice": false,
+  "speech": [
+   [
+    "台词",
+    1.0,
+    "小何灯。"
+   ]
+  ],
+  "lip": "N/A",
+  "lipd": "Not Evaluated",
+  "sidecar_fail": false,
+  "issues": [
+   "手电筒未滚落台阶，位置全程固定",
+   "手电筒未熄灭，图6依然明亮"
+  ]
+ },
+ {
+  "sid": "S03",
+  "status": "Needs Review",
+  "score": 67.0,
+  "model": "wan3.0-video-prime",
+  "mode": "i2v",
+  "attempts": 3,
+  "attempt_models": [
+   "wan3.0-video-prime"
+  ],
+  "size": "1920x1080",
+  "v": 4.0,
+  "a": 4.04,
+  "has_voice": false,
+  "speech": [],
+  "lip": "N/A",
+  "lipd": "N/A",
+  "sidecar_fail": false,
+  "issues": [
+   "图6（末帧）主体丢失：渔船作为核心主体在最后一帧几乎消失，无法体现剧本要求的‘笔直冲向’动作的延续性。",
+   "图5至图6时间连续性断裂：镜头运动不连贯，疑似发生穿模，导致空间关系混乱。"
+  ]
+ },
+ {
+  "sid": "S04",
+  "status": "Passed",
+  "score": 87.8,
+  "model": "wan3.0-video-prime",
+  "mode": "i2v",
+  "attempts": 3,
+  "attempt_models": [
+   "wan3.0-video-prime"
+  ],
+  "size": "1920x1080",
+  "v": 4.0,
+  "a": 4.0,
+  "has_voice": true,
+  "speech": [
+   [
+    "台词",
+    1.0,
+    "爷爷。"
+   ]
+  ],
+  "lip": "Pass",
+  "lipd": "Pass",
+  "sidecar_fail": false,
+  "issues": [
+   "提示词要求'背景中灯塔始终位于画面上方中央'，但在图1-3中，灯塔明显位于画面右侧，并未居中。",
+   "剧本设定景别为'中景'，但图4-6镜头明显推近至近景/特写，虽然增强了情绪，但偏离了初始设定的景别稳定性，且提示词仅提到'小幅跟拍'。"
+  ]
+ },
+ {
+  "sid": "S05",
+  "status": "Needs Review",
+  "score": 94.5,
+  "model": "wan3.0-video-prime",
+  "mode": "i2v",
+  "attempts": 3,
+  "attempt_models": [
+   "wan3.0-video-prime"
+  ],
+  "size": "1920x1080",
+  "v": 5.0,
+  "a": 5.038005,
+  "has_voice": false,
+  "speech": [
+   [
+    "旁白",
+    1.0,
+    "他说过，只要灯亮着，海上的船就能回家。"
+   ]
+  ],
+  "lip": "N/A",
+  "lipd": "Not Evaluated",
+  "sidecar_fail": false,
+  "issues": [
+   "图2的水花形态略显夸张，质感接近白色烟雾或固体团块，而非自然液体飞溅",
+   "图6面部及手部细节因运动模糊略显不清，但整体动作连贯"
+  ]
+ },
+ {
+  "sid": "S06",
+  "status": "Needs Review",
+  "score": 72.5,
+  "model": "wan3.0-video-prime",
+  "mode": "i2v",
+  "attempts": 3,
+  "attempt_models": [
+   "wan3.0-video-prime"
+  ],
+  "size": "1920x1080",
+  "v": 4.0,
+  "a": 4.04,
+  "has_voice": false,
+  "speech": [],
+  "lip": "N/A",
+  "lipd": "N/A",
+  "sidecar_fail": false,
+  "issues": [
+   "首帧煤油灯已亮起，未体现剧本要求的'划燃...点燃...暖光亮起'的从灭到亮的状态转变过程",
+   "图5-6中小女孩右手（画面左侧）消失，存在肢体缺失问题"
+  ]
+ },
+ {
+  "sid": "S07",
+  "status": "Needs Review",
+  "score": 49.2,
+  "model": "wan3.0-video-prime",
+  "mode": "i2v_flf",
+  "attempts": 2,
+  "attempt_models": [
+   "wan3.0-video",
+   "wan3.0-video-prime"
+  ],
+  "size": "1920x1080",
+  "v": 5.0,
+  "a": 5.061995,
+  "has_voice": false,
+  "speech": [],
+  "lip": "N/A",
+  "lipd": "N/A",
+  "sidecar_fail": false,
+  "issues": [
+   "煤油灯位置在手中与支架间反复瞬移，缺乏连贯性",
+   "图5出现逻辑错误：背景透镜发光暗示灯已放入，但小禾手中仍持有煤油灯"
+  ]
+ },
+ {
+  "sid": "S08",
+  "status": "Needs Review",
+  "score": 81.8,
+  "model": "wan3.0-video-prime",
+  "mode": "i2v",
+  "attempts": 2,
+  "attempt_models": [
+   "wan3.0-video-prime"
+  ],
+  "size": "1920x1080",
+  "v": 5.0,
+  "a": 5.038005,
+  "has_voice": false,
+  "speech": [],
+  "lip": "N/A",
+  "lipd": "N/A",
+  "sidecar_fail": false,
+  "issues": [
+   "视频提示词明确要求'金色强光柱自左向右'横扫，但画面显示光柱从图1的中间/右侧位置移动到了图2-4的左侧，移动方向与提示词完全相反（实际为自右向左或位置跳跃）。",
+   "图1到图2之间光柱位置变化较大，缺乏平滑的横扫过渡感。"
+  ]
+ },
+ {
+  "sid": "S09",
+  "status": "Needs Review",
+  "score": 94.2,
+  "model": "wan3.0-video-prime",
+  "mode": "i2v",
+  "attempts": 1,
+  "attempt_models": [
+   "wan3.0-video-prime"
+  ],
+  "size": "1920x1080",
+  "v": 6.0,
+  "a": 6.0,
+  "has_voice": true,
+  "speech": [
+   [
+    "台词",
+    1.0,
+    "灯亮了。"
+   ]
+  ],
+  "lip": "Manual Review",
+  "lipd": "Manual Review",
+  "sidecar_fail": false,
+  "issues": [
+   "首帧（图1）陈伯眼睛已经是睁开状态，未完全体现剧本要求的'缓缓睁开眼'的起始动作。",
+   "图4中陈伯嘴巴张开幅度较大，神情略显惊讶，与剧本描述的'虚弱'基调稍有出入，虽可理解为听到轰鸣声的反应，但过渡可更柔和。"
+  ]
+ },
+ {
+  "sid": "S10",
+  "status": "Passed",
+  "score": 93.2,
+  "model": "wan3.0-video-prime",
+  "mode": "i2v",
+  "attempts": 4,
+  "attempt_models": [
+   "wan3.0-video-prime"
+  ],
+  "size": "1920x1080",
+  "v": 4.0,
+  "a": 4.0,
+  "has_voice": true,
+  "speech": [
+   [
+    "台词",
+    1.0,
+    "我按您教的拧的。"
+   ]
+  ],
+  "lip": "Pass",
+  "lipd": "Pass",
+  "sidecar_fail": false,
+  "issues": [
+   "陈伯在6帧画面中几乎完全静止，缺乏呼吸起伏或微小的头部调整，略显僵硬像模型。",
+   "小禾抱着陈伯的手部（画面下方）在部分帧中细节稍显模糊，手指结构不够清晰。"
+  ]
+ },
+ {
+  "sid": "S11",
+  "status": "Passed",
+  "score": 88.5,
+  "model": "wan3.0-video-prime",
+  "mode": "i2v_flf",
+  "attempts": 3,
+  "attempt_models": [
+   "wan3.0-video-prime"
+  ],
+  "size": "1920x1080",
+  "v": 6.0,
+  "a": 6.06,
+  "has_voice": false,
+  "speech": [
+   [
+    "旁白",
+    1.0,
+    "那是最后的一盏老灯，但那个晚上的光，我记了一辈子。"
+   ]
+  ],
+  "lip": "N/A",
+  "lipd": "Not Evaluated",
+  "sidecar_fail": false,
+  "issues": [
+   "画面缺乏动态变化，图1至图6几乎完全一致，未体现提示词中的'镜头缓慢向前推进'、'毛毯随呼吸轻微起伏'及'渔船晃动'等动态要求。",
+   "虽然提示词要求'黄色雨衣尖端偶尔滴落一颗水珠'，但在关键帧中未观察到水滴动态（可能是静态图限制，但也可能是动态缺失）。"
+  ]
+ },
+ {
+  "sid": "S12",
+  "status": "Passed",
+  "score": 83.8,
+  "model": "wan3.0-video-prime",
+  "mode": "i2v",
+  "attempts": 1,
+  "attempt_models": [
+   "wan3.0-video-prime"
+  ],
+  "size": "1920x1080",
+  "v": 5.0,
+  "a": 5.038005,
+  "has_voice": false,
+  "speech": [],
+  "lip": "N/A",
+  "lipd": "N/A",
+  "sidecar_fail": false,
+  "issues": [
+   "参考图（图7）显示的是雷电交加的巨浪海面，与剧本描述的'风平浪静'及视频内容完全矛盾。视频正确遵循了剧本和提示词，但与提供的参考图严重不一致。",
+   "提示词要求'一轮红日缓缓跃出'，但在6张关键帧中，太阳的位置几乎没有变化，动态感不足，虽然光线变化符合'渐暗'描述。"
+  ]
+ }
+]

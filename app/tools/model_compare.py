@@ -175,14 +175,16 @@ def choose(run_id: str, shot_type_: str, choice: str, reason: str = "") -> dict:
 
 
 def apply_routes(run_id: str) -> dict:
-    """Route a shot type to the preferred non-baseline model where it won."""
+    """Route a shot type to the model that won it. Against the legacy 2.7 baseline only the newer
+    model needs a route; between two Wan 3.0 models either one may differ from the default."""
     r = _read(BASE / run_id / "results.json", None)
     if not r:
         raise KeyError(run_id)
     pair = list(r.get("models") or MODELS)
     baseline = pair[0]
     routes = {t: c["winner"] for t, c in (r.get("choices") or {}).items()
-              if c.get("winner") and c["winner"] not in ("same", baseline)}
+              if c.get("winner") and c["winner"] != "same"
+              and (c["winner"] != baseline or not baseline.startswith("wan2"))}
     settings.save({"video_model_routes": routes})
     r["routes_applied"] = {"routes": routes, "ts": time.time()}
     _write(BASE / run_id / "results.json", r)

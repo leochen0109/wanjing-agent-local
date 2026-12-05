@@ -364,6 +364,45 @@ def pad_audio(src: str | Path, out: str | Path, min_sec: float = 3.0, lead: floa
     return Path(out)
 
 
+def restore_length(synced: str | Path, source: str | Path, out: str | Path, tolerance: float = 0.15) -> Path:
+    """videoretalk trims silence off the driving audio and cuts the picture to match. Keep its
+    lip-synced head, append the rest of the source picture and pad the audio with silence.
+    `out` may be the same file as `synced`."""
+    synced, source, out = Path(synced), Path(source), Path(out)
+    have, want = stream_duration(synced, "v"), stream_duration(source, "v")
+    if have <= 0 or want - have <= tolerance:
+        if synced != out:
+            out.write_bytes(synced.read_bytes())
+        return out
+    info = probe(source)
+    w, h = info["width"], info["height"]
+    norm = f"scale={w}:{h},setsar=1,fps={FPS},format=yuv420p"
+    graph = (f"[0:v]{norm},setpts=PTS-STARTPTS[head];"
+             f"[1:v]{norm},trim=start={have:.3f},setpts=PTS-STARTPTS[tail];"
+             "[head][tail]concat=n=2:v=1:a=0[v]")
+    maps = ["-map", "[v]"]
+    if probe(synced)["has_audio"]:
+        graph += f";[0:a]apad=whole_dur={want:.3f}[a]"
+        maps += ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+    tmp = out.with_name(f"_full_{out.name}")
+    run(["-i", synced, "-i", source, "-filter_complex", graph, *maps,
+         "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-t", f"{want:.3f}", tmp])
+    os.replace(tmp, out)
+    return out
+
+
+def mux_audio(video: str | Path, audio: str | Path, out: str | Path) -> Path:
+    """Replace a clip's audio with `audio`, padded with silence to the picture length."""
+    dur = stream_duration(video, "v")
+    run(["-i", video, "-i", audio, "-filter_complex", f"[1:a]apad=whole_dur={dur:.3f}[a]",
+         "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-t", f"{dur:.3f}", out])
+    return Path(out)
+
+
+def lipsync_failure_marker(video: str | Path) -> Path:
+    return Path(f"{video}.lipsync_failed")
+
+
 TRANSITIONS = {"叠化": ("fade", 0.6), "淡入": ("fadeblack", 0.6), "淡出": ("fadeblack", 0.6),
                "黑场": ("fadeblack", 0.6), "闪白": ("fadewhite", 0.4), "划像": ("wipeleft", 0.5)}
 

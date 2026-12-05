@@ -474,10 +474,30 @@ def normalize_status(st: str | None) -> str | None:
     return LEGACY_STATUS.get(st, st) if st else st
 
 
-def speech_matches(pid: str | None, audio: Path, expected: str) -> dict:
-    """L1 speech check: ASR text vs the script line, character similarity (spec §5.2)."""
+def _syllables(text: str) -> list[str]:
+    """Toned pinyin per Chinese character, so homophones compare equal; other characters unchanged."""
+    try:
+        from pypinyin import Style, lazy_pinyin
+    except ImportError:
+        return list(text)
+    return lazy_pinyin(text, style=Style.TONE3, neutral_tone_with_five=True, errors=lambda x: list(x))
+
+
+def speech_similarity(expected: str, heard: str) -> float:
+    """Best of character and pinyin similarity. ASR cannot tell homophones apart (壑 / 鹤),
+    so a transcript that sounds identical must not count as a wrong line."""
     import difflib
     import re as _re
+    norm = lambda t: _re.sub(r"[\s\W_]+", "", t or "").lower()  # noqa: E731
+    a, b = norm(expected), norm(heard)
+    if not a:
+        return 1.0
+    return max(difflib.SequenceMatcher(None, a, b).ratio(),
+               difflib.SequenceMatcher(None, _syllables(a), _syllables(b), autojunk=False).ratio())
+
+
+def speech_matches(pid: str | None, audio: Path, expected: str) -> dict:
+    """L1 speech check: ASR text vs the script line, character or pinyin similarity (spec §5.2)."""
     from . import timing
     try:
         asr = timing.asr_words(pid, audio)
@@ -487,9 +507,8 @@ def speech_matches(pid: str | None, audio: Path, expected: str) -> dict:
         return {"evaluated": False, "reason": f"ASR 失败: {str(e)[:120]}"}
     if not asr.get("ok"):
         return {"evaluated": False, "reason": asr.get("reason", "ASR 不可用")}
-    norm = lambda t: _re.sub(r"[\s\W_]+", "", t or "")  # noqa: E731
     heard = asr.get("text") or "".join(w.get("text", "") for w in asr.get("words") or [])
-    sim = difflib.SequenceMatcher(None, norm(expected), norm(heard)).ratio() if norm(expected) else 1.0
+    sim = speech_similarity(expected, heard)
     return {"evaluated": True, "similarity": round(sim, 3), "heard": heard, "expected": expected,
             "model": asr.get("model", "")}
 
@@ -913,6 +932,9 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
     issues = [str(x) for x in (vlm_res.get("issues") or []) if x]
     l1: list[str] = []                 # deterministic failures (spec §5.2 L1): the shot fails
     flags: list[dict] = []             # model findings (L2): a person looks, unless the check is gated in
+    lip_mark = media.lipsync_failure_marker(vpath)
+    if lip_mark.exists():
+        l1.append("口型后处理失败，画面口型未与台词同步：" + lip_mark.read_text(encoding="utf-8")[:120])
     autofail = set(s.get("qa_autofail_checks") or [])
 
     def flag(check: str, message: str, times: list | None = None) -> None:
