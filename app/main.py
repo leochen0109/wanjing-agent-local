@@ -14,7 +14,7 @@ from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import ab, calibration, eval_bridge, llm, pipeline, qa, runs, settings, store
+from . import ab, calibration, eval_bridge, llm, pipeline, qa, runs, settings, store, version
 from .agents import orchestrator as orch
 from .agents import skills as sk
 from .providers.dashscope import VOICES, DashScope
@@ -92,7 +92,8 @@ def lib_file(name: str):
 def meta():
     skills = [{**x, "cover": covers_tool.cover_url(x["id"]), "cover_alt": f"{x['name']} — {x['tagline']}"}
               for x in sk.SKILLS]
-    return {"skills": skills, "styles": sk.styles(), "voices": VOICES, "settings": settings.public_view()}
+    return {"skills": skills, "styles": sk.styles(), "voices": VOICES, "settings": settings.public_view(),
+            "version": version.info()}
 
 
 @app.get("/api/settings")
