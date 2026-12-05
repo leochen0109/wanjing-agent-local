@@ -355,10 +355,10 @@ function renderChat() {
 }
 
 // ------------------------------------------------------------ panel
-const TABS = [['script', '剧本'], ['anchors', '主体'], ['storyboard', '故事板'], ['film', '成片'], ['assets', '素材'], ['psettings', '项目设置']];
+const TABS = [['script', '剧本'], ['anchors', '主体'], ['storyboard', '故事板'], ['review', 'QA 审核'], ['film', '成片'], ['assets', '素材'], ['psettings', '项目设置']];
 function renderTabs() {
   const p = S.proj;
-  const n = { anchors: p.anchors.length, storyboard: p.shots.length };
+  const n = { anchors: p.anchors.length, storyboard: p.shots.length, review: p.shots.filter(x => x.v2_status === 'Manual Review').length };
   $('#ptabs').innerHTML = TABS.map(([k, v]) => `<button data-tab="${k}" class="${S.tab === k ? 'on' : ''}">${v}${n[k] ? `<span class="n">${n[k]}</span>` : ''}</button>`).join('') +
     `<div class="right">${p.running ? '<span class="tag run">Agent 工作中</span>' : ''}</div>`;
   $$('[data-tab]').forEach(b => b.onclick = () => { S.tab = b.dataset.tab; S.userTab = true; S.panelSig = ''; renderTabs(); renderPanel(); });
@@ -370,12 +370,12 @@ function editing() {
 }
 function renderPanel(force) {
   const p = S.proj;
-  const sig = JSON.stringify([S.tab, p.script, p.anchors, p.shots, p.output, p.settings, p.quick, p.bgm, p.running, S.scriptEdit, p.media_mode]);
+  const sig = JSON.stringify([S.tab, p.cost, p.script, p.anchors, p.shots, p.output, p.settings, p.quick, p.bgm, p.running, S.scriptEdit, p.media_mode]);
   if (!force && sig === S.panelSig) return;
   if (!force && editing()) return;
   S.panelSig = sig;
   const body = $('#pbody'); const st = body.scrollTop;
-  body.innerHTML = stagesHTML() + ({ script: scriptHTML, anchors: anchorsHTML, storyboard: boardHTML, film: filmHTML, assets: assetsHTML, psettings: psettingsHTML }[S.tab] || scriptHTML)();
+  body.innerHTML = stagesHTML() + ({ script: scriptHTML, anchors: anchorsHTML, storyboard: boardHTML, film: filmHTML, review: reviewHTML, assets: assetsHTML, psettings: psettingsHTML }[S.tab] || scriptHTML)();
   body.scrollTop = st;
 }
 const disabled = () => S.proj.running ? 'disabled' : '';
@@ -531,6 +531,63 @@ function boardHTML() {
   }).join('')}</div>`;
 }
 
+
+// ---- V2.2 manual review (spec §9.3.1): every Manual Review shot gets a human decision
+const V2ST = { 'QA Passed': ['ok', 'AI 通过'], 'QA Passed (Human)': ['ok', '人工通过'], 'Manual Review': ['warn', '待人工审核'],
+  'Failed': ['err', '未通过'], 'Script Revision': ['warn', '剧本修订'], 'QA Running': ['run', '质检中'], 'Generating': ['run', '生成中'] };
+const v2tag = st => { const [c, t] = V2ST[st] || ['', st || '未质检']; return `<span class="tag ${c}">${esc(t)}</span>`; };
+const fmtS = v => v == null ? '—' : (+v).toFixed(2) + 's';
+function judgeHTML(q) {
+  const out = [];
+  const c = q.state_confirmation;
+  if (c) out.push(`<div class="jrow"><b>首尾状态 · 第二评委</b> 复核范围：${c.scope === 'persistent' ? '全程（' + (c.frame_times || []).length + ' 帧）' : '结尾 1.5 秒'} · 结论 <span class="tag ${c.verdict === 'contradiction' ? 'err' : c.verdict === 'consistent' ? 'ok' : 'warn'}">${esc(c.verdict)}</span>
+    ${c.problem_times && c.problem_times.length ? ` · 问题出现在 ${c.problem_times.map(fmtS).join('、')}` : ''}<p>${esc(c.evidence || '')}</p>
+    ${(c.frames || []).length ? `<div class="hist">${c.frames.map((f, i) => `<img src="${F(f)}" data-zoom="${F(f)}" class="${(c.problem_frames || []).includes(i + 1) ? 'on' : ''}" title="${fmtS((c.frame_times || [])[i])}">`).join('')}</div>` : ''}</div>`);
+  const lv = (q.audio_check || {}).lip_sync_votes;
+  if (lv && lv.length) out.push(`<div class="jrow"><b>口型 · 两位评委</b> 结论 ${esc(q.lip_sync || '')}${lv.map(v => `<p>${esc(v.model)}：${esc(v.error ? '不可用' : v.lip_sync)} ${esc(v.evidence || '')}</p>`).join('')}</div>`);
+  const t = q.narration_timing;
+  if (t && t.evaluated) out.push(`<div class="jrow"><b>旁白时序</b> 画面状态变化 ${fmtS(t.t_state)} · 旁白说“${esc(t.word)}” ${fmtS(t.t_speech)} · <span class="tag ${t.consistent ? 'ok' : t.consistent === false ? 'err' : 'warn'}">${t.consistent ? '一致' : t.consistent === false ? '旁白过早' : '未测到状态变化'}</span>
+    <p>测量方法：${esc(t.method_state)}，${esc(t.method_speech)}${t.fix_plan ? ` · 建议修复：${esc(t.fix_plan.why)}` : ''}</p></div>`);
+  if ((q.issues || []).length) out.push(`<div class="jrow"><b>第一评委问题</b><p>${esc(q.issues.join('；'))}</p></div>`);
+  return out.join('');
+}
+function reviewHTML() {
+  const p = S.proj; const sh = p.shots;
+  const cnt = st => sh.filter(x => x.v2_status === st).length;
+  const cost = p.cost || {};
+  const head = `<div class="toolbar"><button class="btn" data-act="review_shots" ${disabled()}>按当前 QA 规则全量质检</button>
+    <span class="stat">AI 通过 ${cnt('QA Passed')} · 人工通过 ${cnt('QA Passed (Human)')} · 待人工审核 ${cnt('Manual Review')} · 未通过 ${cnt('Failed')} · 剧本修订 ${cnt('Script Revision')} / 共 ${sh.length} 镜</span>
+    ${cost.spent_cny != null ? `<span class="stat">已用 ¥${(+cost.spent_cny).toFixed(2)} / 上限 ¥${(+cost.limit_cny || 0).toFixed(0)}</span>` : ''}</div>
+    <div class="v2strip">${sh.map(x => `<span title="${esc((x.qa_video || {}).total_score ?? '')}">${x.id} ${v2tag(x.v2_status)}</span>`).join('')}</div>`;
+  const items = sh.filter(x => x.v2_status === 'Manual Review' || x.v2_status === 'Script Revision' || (x.review_log || []).length);
+  if (!items.length) return head + `<div class="empty"><b>没有需要人工审核的镜头</b>质检后评委意见不一致、无法判断、超预算或分数在 65–80 之间的镜头会出现在这里。</div>`;
+  return head + items.map(x => {
+    const q = x.qa_video || {};
+    const atts = (x.attempts_video || []).filter(a => a.path);
+    const sel = (S.revSel || {})[x.id] ?? (atts.find(a => a.path === x.video) || {}).attempt;
+    const reasons = (q.review_reasons || []).length ? q.review_reasons : [q.total_score != null ? `最高分 ${q.total_score}/100，未达阈值` : '预算停止或无法判断'];
+    const pending = x.v2_status === 'Manual Review' || x.v2_status === 'Script Revision';
+    return `<div class="rcard"><div class="rh"><b>${x.id}</b> ${v2tag(x.v2_status)} <span class="stat">AI 评分 ${q.total_score ?? '—'}/100 · 规则版本 ${esc(q.qa_version || '旧版')}</span></div>
+      ${pending ? `<div class="warnbox">${reasons.map(esc).join('<br>')}</div>` : ''}
+      <div class="rbody"><div class="rcands">${atts.map(a => { const aq = a.qa || {}; return `<label class="rcand ${a.attempt === sel ? 'on' : ''}">
+          <video src="${F(a.path)}" controls preload="none" ${a.keyframe ? `poster="${F(a.keyframe)}"` : ''}></video>
+          <span><input type="radio" name="rc_${x.id}" data-rsel="${x.id}" value="${a.attempt}" ${a.attempt === sel ? 'checked' : ''}> 候选 #${a.attempt} · ${esc(a.source || '')}${a.path === x.video ? ' · 当前使用' : ''}</span>
+          <span class="stat">${aq.total_score ?? '—'} 分${aq.hard_fail ? ' · 硬性失败' : ''}${aq.qa_version !== q.qa_version ? ' · 旧规则评分' : ''}</span></label>`; }).join('')}</div>
+        <div class="rinfo"><p class="stat">画面：${esc(x.action || '')}</p>${x.narration ? `<p class="stat">旁白：${esc(x.narration)}</p>` : ''}${x.dialogue ? `<p class="stat">台词：${esc(x.speaker || '')} ${esc(x.dialogue)}</p>` : ''}
+          ${(q.sampled_frames || []).length ? `<div class="hist">${q.sampled_frames.map(f => `<img src="${F(f)}" data-zoom="${F(f)}">`).join('')}</div>` : ''}
+          ${judgeHTML(q)}</div></div>
+      ${pending ? `<div class="rform"><input data-rf="reviewer" data-sid="${x.id}" placeholder="审核人" value="${esc(S.reviewer || '')}" style="width:120px">
+        <input data-rf="reason" data-sid="${x.id}" placeholder="结论理由（必填）" style="flex:1">
+        <input data-rf="fix" data-sid="${x.id}" placeholder="修复要求（判失败时可填）" style="flex:1"></div>
+      <div class="ops"><button class="btn sm pri" data-x="hrev" data-d="pass" data-sid="${x.id}">人工通过（采用所选候选）</button>
+        <button class="btn sm" data-x="hrev" data-d="fail" data-sid="${x.id}">人工判失败</button>
+        <button class="btn sm" data-x="hrev" data-d="fail" data-regen="1" data-sid="${x.id}" ${disabled()}>判失败并重新生成</button>
+        <button class="btn sm ghost" data-x="hrev" data-d="script_issue" data-sid="${x.id}">标记为剧本问题</button></div>` : ''}
+      ${(x.review_log || []).length ? `<div class="rlog">${x.review_log.map(r => `<div>${new Date(r.ts * 1000).toLocaleString()} · ${esc(r.reviewer)} · ${esc(r.decision)} · ${esc(r.status_before)} → ${esc(r.status_after)} · 候选 #${esc(r.attempt ?? '')} · ${esc(r.reason)}${r.fix_request ? ' · 修复要求：' + esc(r.fix_request) : ''}</div>`).join('')}</div>` : ''}
+    </div>`;
+  }).join('');
+}
+
 // ---- film
 function filmHTML() {
   const p = S.proj; const o = p.output || {};
@@ -616,10 +673,26 @@ function bindPanel() {
       if (x === 'delShot') { if (confirm(`删除镜头 ${t.dataset.sid}？`)) { await api('DELETE', `/api/projects/${pid}/shots/${t.dataset.sid}`); poll(); } return; }
       if (x === 'bgm') { const [f] = await pickFiles('audio/*', false); if (!f) return; const fd = new FormData(); fd.append('file', f); await api('POST', `/api/projects/${pid}/bgm`, fd, true); toast('配乐已设置，重新合成后生效'); return poll(); }
       if (x === 'bgmDel') { await api('DELETE', `/api/projects/${pid}/bgm`); return poll(); }
+      if (x === 'hrev') {
+        const sid = t.dataset.sid; const v = f => ($(`[data-rf="${f}"][data-sid="${sid}"]`) || {}).value || '';
+        const r = $(`input[name="rc_${sid}"]:checked`);
+        const body = { decision: t.dataset.d, reason: v('reason').trim(), reviewer: v('reviewer').trim(), fix_request: v('fix').trim(),
+          attempt: t.dataset.d === 'pass' && r ? +r.value : null, regenerate: !!t.dataset.regen };
+        if (!body.reason) return toast('请填写结论理由');
+        S.reviewer = body.reviewer;
+        const res = await api('POST', `/api/projects/${pid}/shots/${sid}/review`, body);
+        toast(res.regenerating ? `${sid} 已判失败，正在重新生成` : `${sid}：${res.record.status_after}`); return poll();
+      }
     } catch (err) { toast(err.message); }
   });
   body.addEventListener('change', async e => {
     const t = e.target; const pid = S.pid;
+    if (t.dataset.rsel) {   // choose a candidate without re-rendering (keeps what the reviewer typed)
+      S.revSel = { ...(S.revSel || {}), [t.dataset.rsel]: +t.value };
+      $$(`input[name="rc_${t.dataset.rsel}"]`).forEach(r => r.closest('.rcand').classList.toggle('on', r.checked));
+      return;
+    }
+    if (t.dataset.rf) { if (t.dataset.rf === 'reviewer') S.reviewer = t.value; return; }
     try {
       if (t.dataset.sf) {
         let v = t.value; if (t.dataset.sf === 'duration') v = +v;

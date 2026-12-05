@@ -67,6 +67,8 @@ DEFAULTS: dict = {
     "qa_threshold": 80,          # 0..100 pass mark for V2 QA engine
     "max_retries": 3,            # max total generation attempts per shot asset (configurable)
     "budget_limit_cny": 500.0,   # per-project CNY budget circuit breaker
+    "run_cap_cny": 60.0,         # V2.2: cap for one QA / repair run, on top of the project cap
+    "asr_model": "qwen-audio-3.1-asr-flash",  # V2.2: word timestamps for the narration timing check
     "omni_model": "qwen3.5-omni-plus",
     "omni_fallback_models": ["qwen3.8-omni-flash", "qwen3-omni-flash"],
     "image_workers": 3,

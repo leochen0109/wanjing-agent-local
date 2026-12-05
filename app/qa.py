@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import json
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,13 @@ STATUSES = (
     "Manual Review",
     "Completed",
 )
+# V2.2 additions: a human decision on a Manual Review shot (spec §9.3.1)
+HUMAN_PASSED = "QA Passed (Human)"
+SCRIPT_REVISION = "Script Revision"
+
+# Version of the QA rules, prompts and thresholds. Scores from different versions are never
+# compared directly: older candidates are re-scored first (spec §5.4, R5).
+QA_VERSION = "2.2.0"
 
 DEFAULT_WEIGHTS = {
     "visual_quality": 20.0,
@@ -59,6 +67,7 @@ UNIT_COST_CNY = {
     "vlm_qa": 0.03,
     "omni_qa": 0.04,
     "llm_rewrite": 0.02,
+    "asr": 0.01,
 }
 
 
@@ -91,16 +100,55 @@ def get_budget_limit(pid: str, s: dict | None = None) -> float:
 
 
 def check_budget(pid: str, next_cost_cny: float, s: dict | None = None) -> float:
-    """Verify spending `next_cost_cny` stays within project budget; returns current spent."""
+    """Verify spending `next_cost_cny` stays within the project cap and, while a run is open,
+    within that run's own cap (spec §5.4, R7). Returns current spent."""
     s = s or settings.load()
     limit = get_budget_limit(pid, s)
     p = store.get(pid)
-    spent = float((p.get("cost") or {}).get("spent_cny") or 0.0)
+    cost = p.get("cost") or {}
+    spent = float(cost.get("spent_cny") or 0.0)
     if spent + next_cost_cny > limit:
         raise BudgetExceededError(
             f"触发项目预算熔断：当前已累计约 ¥{spent:.2f}，本次预计 ¥{next_cost_cny:.2f}，超出上限 ¥{limit:.2f}"
         )
+    run = cost.get("run") or {}
+    if run.get("cap_cny"):
+        used = spent - float(run.get("start_spent") or 0.0)
+        if used + next_cost_cny > float(run["cap_cny"]):
+            raise BudgetExceededError(
+                f"触发单次运行上限：本次运行（{run.get('label', '')}）已用约 ¥{used:.2f}，"
+                f"本次预计 ¥{next_cost_cny:.2f}，超出运行上限 ¥{float(run['cap_cny']):.2f}"
+            )
     return spent
+
+
+@contextmanager
+def budget_run(pid: str, cap_cny: float, label: str = ""):
+    """Open a spending window with its own cap on top of the project cap (spec §5.4, R7).
+
+    The run record (start/end spend) is kept in project.cost.runs so every batch run's
+    cost can be audited afterwards."""
+    with store.edit(pid) as p:
+        cost = p.setdefault("cost", {"spent_cny": 0.0, "limit_cny": get_budget_limit(pid), "calls": 0})
+        cost["run"] = {"label": label, "cap_cny": float(cap_cny), "start_spent": float(cost.get("spent_cny") or 0.0),
+                       "started_at": time.time()}
+    status = "finished"
+    try:
+        yield
+    except BudgetExceededError:
+        status = "stopped_by_cap"
+        raise
+    except Exception:
+        status = "error"
+        raise
+    finally:
+        with store.edit(pid) as p:
+            cost = p.setdefault("cost", {})
+            run = cost.pop("run", None) or {}
+            end = float(cost.get("spent_cny") or 0.0)
+            run.update({"ended_at": time.time(), "end_spent": end,
+                        "used_cny": round(end - float(run.get("start_spent") or 0.0), 4), "status": status})
+            cost.setdefault("runs", []).append(run)
 
 
 def record_cost_and_call(pid: str, cost_cny: float, call_record: dict | None = None) -> dict:
@@ -417,12 +465,24 @@ def v2_status_for(q: dict | None, *, budget_stopped: bool = False) -> str:
     return "Failed"
 
 
+def _rel(pid: str | None, path: Path) -> str:
+    if pid:
+        try:
+            return store.rel(pid, path)
+        except Exception:
+            pass
+    return str(path)
+
+
 # ====================================================================== second look at a claimed contradiction
+# Spec §5.2 D (V2.2): the second judge looks where the claimed problem is.
+#   end state claim        -> at least 3 frames from the last 1.5 s (plus start/middle for context)
+#   persistent state claim -> at least 8 frames evenly over the whole clip, and it must say which frames show it
 STATE_CONFIRM_PROMPT = """你是独立的第二位质检评委，只负责核实一个具体问题。
-这 {n} 张图按时间顺序取自同一个分镜视频，最后 3 张取自视频最后 1.5 秒。
+这 {n} 张图按时间顺序取自同一个分镜视频，每张图对应的时间：{stamps}。其中最后 {k_end} 张取自视频最后 1.5 秒。
 【剧本动作】{action}
 【旁白/台词】{speech}
-【第一位评委的结论】该镜头存在“画面末态与剧本/旁白直接矛盾”：{claim}
+【第一位评委指出的问题】该镜头的结束状态与剧本/旁白直接矛盾：{claim}
 
 请独立判断，不要附和第一位评委：
 1. 先用一句话写出剧本要求的镜头结束状态（required_end_state）。只写剧本明确要求的，不要脑补。
@@ -435,43 +495,120 @@ STATE_CONFIRM_PROMPT = """你是独立的第二位质检评委，只负责核实
 
 只输出合法 JSON：
 {{"required_end_state": "...", "observed_end_state": "...", "verdict": "contradiction|consistent|unclear",
-  "script_conflict": true或false, "conflict_note": "...", "evidence": "引用具体第几帧看到了什么"}}"""
+  "problem_frames": [出现问题的图序号], "script_conflict": true或false, "conflict_note": "...",
+  "evidence": "引用具体第几帧看到了什么"}}"""
+
+STATE_PERSIST_PROMPT = """你是独立的第二位质检评委，只负责核实一个具体问题。
+这 {n} 张图按时间顺序、均匀取自同一个分镜视频的全程，每张图对应的时间：{stamps}。
+【剧本动作】{action}
+【旁白/台词】{speech}
+【第一位评委指出的问题】镜头里某个应当持续保持的状态没有保持（或出现了不该出现的状态）：{claim}
+
+请独立判断，不要附和第一位评委：
+1. 用一句话写出剧本要求在整个镜头中保持的状态（required_state）。只写剧本明确要求的，不要脑补。
+2. 逐张检查，列出违反这个要求的图序号（problem_frames）以及对应时间段（problem_span，例如 "0.2s–2.0s"）。
+3. 判断 verdict：
+   - "contradiction"：有连续多帧（或关键时段）明显违反要求，观众会看出矛盾。
+   - "consistent"：要求基本一直保持，只有一两帧的轻微偏差，或只是程度上的差别。
+   - "unclear"：画面无法判断（太暗、太糊、主体不可见）。
+4. 若剧本自身前后要求互相冲突，把 script_conflict 设为 true，并在 conflict_note 写明。
+
+只输出合法 JSON：
+{{"required_state": "...", "observed_state": "...", "verdict": "contradiction|consistent|unclear",
+  "problem_frames": [出现问题的图序号], "problem_span": "...", "script_conflict": true或false,
+  "conflict_note": "...", "evidence": "引用具体第几帧看到了什么"}}"""
+
+_PERSIST_WORDS = ("始终", "一直", "全程", "持续", "整段", "整个镜头", "前半", "开头", "前段", "中段", "开场", "全片",
+                  "从头到尾", "不应出现", "不该出现", "persist", "throughout", "whole clip", "first half")
+_END_WORDS = ("末尾", "末帧", "最后", "结尾", "结束", "末态", "终态", "最终", "end state", "last frame", "ending")
+
+
+def claim_scope(claim: str, hint: str | None = None) -> str:
+    """Decide where the claimed problem lives: "end" (the final state) or "persistent" (a state that
+    should hold over the whole shot). The first judge's own label wins; otherwise the claim's wording."""
+    h = (hint or "").strip().lower()
+    if h in ("end", "persistent"):
+        return h
+    c = (claim or "").lower()
+    if any(w in c for w in _PERSIST_WORDS) and not any(w in c for w in _END_WORDS):
+        return "persistent"
+    return "end"
+
+
+def confirm_sample_times(dur: float, scope: str) -> list[float]:
+    """Frame times for the second look (spec §5.2 D)."""
+    dur = max(float(dur or 0), 1.0)
+    last = max(0.1, dur - 0.12)
+    if scope == "persistent":
+        n = 10
+        first = 0.1
+        return [round(first + (last - first) * i / (n - 1), 2) for i in range(n)]
+    tail = [max(0.1, dur - 1.45), max(0.1, dur - 1.0), max(0.1, dur - 0.55), last]
+    head = [0.15, round(dur * 0.5, 2)]
+    out: list[float] = []
+    for t in head + tail:
+        t = round(t, 2)
+        if not out or t > out[-1] + 0.05:
+            out.append(t)
+    return out
 
 
 def confirm_state_contradiction(pid: str | None, shot: dict, video_path: str | Path, claim: str,
-                                frames_dir: Path) -> dict:
-    """Independent second look (8 frames, end-weighted) before a state contradiction may hard-fail a shot."""
+                                frames_dir: Path, scope: str | None = None) -> dict:
+    """Independent second look before a state contradiction may hard-fail a shot.
+
+    The frames it gets depend on what the first judge claimed: the end of the clip for an
+    end-state claim, the whole clip for a state that should hold throughout (R2: S04's problem
+    was in the first half, which an end-only look could never confirm)."""
     s = settings.load()
     vpath = Path(video_path)
     dur = media.probe(vpath)["duration"] or 4.0
+    scope = claim_scope(claim, scope)
     frames_dir.mkdir(parents=True, exist_ok=True)
-    stamps = [0.15, dur * 0.25, dur * 0.45, dur * 0.65, dur * 0.8, max(0.2, dur - 1.4), max(0.2, dur - 0.75), max(0.2, dur - 0.12)]
     frames: list[Path] = []
-    for i, t in enumerate(stamps):
-        fp = frames_dir / f"confirm_{i:02d}_{int(t * 100):04d}.jpg"
+    used: list[float] = []
+    for i, t in enumerate(confirm_sample_times(dur, scope)):
+        fp = frames_dir / f"confirm_{scope}_{i:02d}_{int(t * 100):04d}.jpg"
         try:
             media.extract_frame(vpath, fp, at=t, last=False)
             if fp.exists() and fp.stat().st_size > 0:
                 frames.append(fp)
+                used.append(t)
         except Exception:
             continue
-    if len(frames) < 3:
-        return {"verdict": "unclear", "evidence": "无法抽取足够的末段帧", "evaluated": False}
+    need = 8 if scope == "persistent" else 3
+    if len(frames) < need:
+        return {"verdict": "unclear", "scope": scope, "evidence": "无法抽取足够的复核帧", "evaluated": False}
     speech = " / ".join(x for x in ((shot.get("narration") or "").strip(), (shot.get("dialogue") or "").strip()) if x) or "无"
+    stamps = "，".join(f"图{i + 1}={t:.2f}s" for i, t in enumerate(used))
+    k_end = sum(1 for t in used if t >= dur - 1.5)
+    tmpl = STATE_PERSIST_PROMPT if scope == "persistent" else STATE_CONFIRM_PROMPT
     if pid:
         check_budget(pid, UNIT_COST_CNY["vlm_qa"], s)
-    res = llm.vision_json(STATE_CONFIRM_PROMPT.format(n=len(frames), action=shot.get("action", ""), speech=speech,
-                                                      claim=claim or "末态未达成"), frames)
+    res = llm.vision_json(tmpl.format(n=len(frames), stamps=stamps, k_end=k_end, action=shot.get("action", ""),
+                                      speech=speech, claim=claim or "状态与剧本不符"), frames)
     if pid:
         record_cost_and_call(pid, UNIT_COST_CNY["vlm_qa"], {
-            "ts": round(time.time(), 3), "request_type": "vlm_qa_confirm",
+            "ts": round(time.time(), 3), "request_type": f"vlm_qa_confirm_{scope}",
             "model": s.get("vl_model", "qwen3-vl-plus"), "shot_id": shot.get("id"), "final_status": "succeeded",
         })
     verdict = str(res.get("verdict") or "unclear").strip().lower()
     res["verdict"] = verdict if verdict in ("contradiction", "consistent", "unclear") else "unclear"
     res["script_conflict"] = bool(res.get("script_conflict"))
+    pf = []
+    for x in res.get("problem_frames") or []:
+        try:
+            k = int(x)
+            if 1 <= k <= len(used):
+                pf.append(k)
+        except (TypeError, ValueError):
+            continue
+    res["problem_frames"] = pf
+    res["problem_times"] = [used[k - 1] for k in pf]
+    res["scope"] = scope
     res["evaluated"] = True
-    res["frames"] = [str(f) for f in frames]
+    res["frame_times"] = used
+    res["frames"] = [_rel(pid, f) for f in frames]
     return res
 
 
@@ -593,6 +730,8 @@ VIDEO_QA_PROMPT = """你是严格的电影成片分镜质检评委（Multi-Frame
   "character_consistency": {char_field_hint},
   "temporal_consistency": 0到100整数,
   "state_contradiction": true或false（存在画面与旁白/剧本目标末态直接矛盾时必须为true）,
+  "contradiction_scope": "end|persistent|none"（state_contradiction 为 true 时填写：问题在结束状态填 end；问题是某个应当全程保持的状态没有保持（例如前半段就出现了不该出现的东西）填 persistent；无矛盾填 none）,
+  "contradiction_claim": "state_contradiction 为 true 时，用一句话写出具体是什么状态、在哪一段画面与剧本矛盾；否则填空字符串",
   "severe_defect": true或false（严重画面崩坏/严重穿帮时为true）,
   "frame_progression": "一句话客观描述图1首帧到图{n_frames}末帧实际看到的变化（特别是灯光/动作/表情状态）",
   "issues": ["具体问题1", "具体问题2"],
@@ -623,6 +762,7 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
             "hard_fail_reasons": file_issues,
             "issues": file_issues,
             "fix_suggestion": "重新生成视频文件",
+            "qa_version": QA_VERSION,
             "not_evaluated": ["lip_sync"],
             "ts": time.time(),
         }
@@ -657,6 +797,7 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
             "hard_fail_reasons": ["无法从视频抽取有效首尾关键帧"],
             "issues": ["无法从视频抽取有效首尾关键帧"],
             "fix_suggestion": "重新生成视频",
+            "qa_version": QA_VERSION,
             "not_evaluated": ["lip_sync"],
             "ts": time.time(),
         }
@@ -778,8 +919,9 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
     if state_contradiction:
         # Never hard-fail on one judge's reading of 4 frames: a second, independent look decides
         try:
-            confirm = confirm_state_contradiction(pid, shot, vpath, str(vlm_res.get("frame_progression") or ""),
-                                                  frames_dir / "confirm")
+            claim = str(vlm_res.get("contradiction_claim") or vlm_res.get("frame_progression") or "")
+            confirm = confirm_state_contradiction(pid, shot, vpath, claim, frames_dir / "confirm",
+                                                  scope=str(vlm_res.get("contradiction_scope") or ""))
         except BudgetExceededError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -789,8 +931,31 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
             review_reasons.append("两位评委对首尾状态是否矛盾意见不一致（复核结论：%s）" % confirm["verdict"])
         if confirm.get("script_conflict"):
             issues.append(f"剧本自身对结束状态的要求互相冲突：{confirm.get('conflict_note', '')}")
+    # Narration timing for state-change shots (spec §4.1.1): the line must not name the change
+    # before it happens on screen. Measured, then confirmed by a second look before it can hard-fail.
+    timing_res: dict | None = None
+    timing_failed = False
+    if pid and narr_text and shot.get("narr_audio") and check_audio:
+        from . import timing
+        if timing.state_word(narr_text):
+            try:
+                timing_res = timing.check_narration_timing(pid, shot, vpath)
+                if timing_res.get("verdict") == "too_early":
+                    tc = timing.confirm_timing(pid, shot, vpath, timing_res)
+                    timing_res["confirmation"] = tc
+                    msg = (f"旁白在 {timing_res['t_speech']:.2f}s 说出“{timing_res['word']}”，"
+                           f"画面状态在 {timing_res['t_state']:.2f}s 才变化")
+                    if tc.get("confirmed"):
+                        timing_failed = True
+                        issues.append(msg)
+                    else:
+                        review_reasons.append(msg + f"（复核看到的状态：{tc.get('state_at_speech')}），需人工确认")
+            except BudgetExceededError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                timing_res = {"applicable": True, "evaluated": False, "reason": f"时序检查失败: {e}"}
     severe_defect = bool(vlm_res.get("severe_defect", False))
-    hard_fail = state_contradiction or severe_defect or len(unexpected_blacks) >= 2 or lip_failed
+    hard_fail = state_contradiction or severe_defect or len(unexpected_blacks) >= 2 or lip_failed or timing_failed
     hard_reasons = []
     if lip_failed:
         hard_reasons.append("口型驱动镜头说话时口型不动或明显不同步（两位评委一致）")
@@ -798,6 +963,8 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
         hard_reasons.append("画面首尾状态与旁白/剧本事件发生直接矛盾（state_contradiction，经第二评委复核确认）")
     if severe_defect:
         hard_reasons.append("存在严重视觉崩坏或穿帮（severe_defect）")
+    if timing_failed:
+        hard_reasons.append("旁白说出状态变化早于画面（时序矛盾，经第二评委复核确认）")
     if len(unexpected_blacks) >= 2:
         hard_reasons.append("视频存在多段异常黑屏故障")
 
@@ -817,7 +984,9 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
         "stage": "video",
         "score": max(1, min(10, round(scored["total_score"] / 10))),
         "state_contradiction": state_contradiction,
+        "qa_version": QA_VERSION,
         "state_confirmation": confirm,
+        "narration_timing": timing_res,
         "script_conflict": bool(confirm and confirm.get("script_conflict")),
         "lip_sync": lip.get("lip_sync"),
         "needs_review": bool(review_reasons),
@@ -972,6 +1141,11 @@ def pick_best_attempt(attempts: list[dict], project_dir: Path | None = None) -> 
         valid.append(a)
     if not valid:
         return None
+    # Scores from different QA versions are not comparable (spec §5.4): when some candidates were
+    # judged under the current rules, only those compete. Callers re-score older ones first.
+    current = [a for a in valid if (a.get("qa") or {}).get("qa_version") == QA_VERSION]
+    if current:
+        valid = current
 
     def rank_key(item: dict) -> tuple:
         q = item.get("qa") or {}

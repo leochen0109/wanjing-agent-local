@@ -7,7 +7,7 @@ from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import llm, pipeline, settings, store
+from . import llm, pipeline, qa, settings, store
 from .agents import orchestrator as orch
 from .agents import skills as sk
 from .providers.dashscope import VOICES, DashScope
@@ -317,6 +317,14 @@ def reorder(pid: str, body: dict = Body(...)):
 
 
 # ------------------------------------------------------------------ direct actions (buttons)
+def _capped(pid: str, label: str, kwargs: dict, fn):
+    """Every QA / repair run gets its own spending cap on top of the project cap (spec §5.4, R7)."""
+    cap = float(kwargs.get("run_cap_cny") or settings.load().get("run_cap_cny") or 60)
+    with qa.budget_run(pid, cap, label):
+        return fn()
+
+
+
 ACTIONS = {
     "design_anchors": ("主体设计师 · 提取锚点", lambda r, **k: r.design_anchors(k.get("instruction", ""))),
     "render_anchors": ("美术 · 生成主体设定图", lambda r, **k: r.render_anchor_images(k.get("ids"), k.get("force", False))),
@@ -324,8 +332,10 @@ ACTIONS = {
     "render_keyframes": ("摄影 · 生成分镜首帧", lambda r, **k: r.render_keyframes(k.get("ids"), k.get("force", False))),
     "synth": ("配音师 · 合成配音", lambda r, **k: r.synthesize_voice(k.get("ids"), k.get("force", False))),
     "render_videos": ("摄影 · 生成镜头视频", lambda r, **k: r.render_shot_videos(k.get("ids"), k.get("force", False), k.get("mode"))),
-    "review_shots": ("质检 · 全量分镜QA", lambda r, **k: pipeline.review_all_shots(r.pid, k.get("ids"), progress=r.progress)),
-    "remediate_shot": ("质检 · 修复单个分镜", lambda r, **k: pipeline.remediate_shot(r.pid, k["shot_id"], num_candidates=int(k.get("candidates", 1)))),
+    "review_shots": ("质检 · 全量分镜QA", lambda r, **k: _capped(r.pid, "全量分镜QA", k, lambda: pipeline.review_all_shots(r.pid, k.get("ids"), progress=r.progress))),
+    "remediate_shot": ("质检 · 修复单个分镜", lambda r, **k: _capped(r.pid, f"修复 {k['shot_id']}", k, lambda: pipeline.remediate_shot(r.pid, k["shot_id"], num_candidates=int(k.get("candidates", 1))))),
+    "rescore_shot": ("质检 · 按新规则复评候选", lambda r, **k: _capped(r.pid, f"复评 {k['shot_id']}", k, lambda: pipeline.rescore_shot(r.pid, k["shot_id"]))),
+    "fix_timing": ("质检 · 旁白时序检查与修复", lambda r, **k: _capped(r.pid, f"时序 {k['shot_id']}", k, lambda: pipeline.fix_narration_timing(r.pid, k["shot_id"]))),
     "assemble": ("剪辑师 · 合成成片", lambda r, **k: r.assemble_film(k.get("subtitles"))),
     "run_production": ("制片 · 一键成片", lambda r, **k: r.run_production(k.get("from_step", "anchors"))),
 }
@@ -340,6 +350,33 @@ def action(pid: str, body: dict = Body(...)):
     label, fn = ACTIONS[name]
     kwargs = {k: v for k, v in body.items() if k != "action"}
     return _busy(orch.run_action(pid, label, lambda r: fn(r, **kwargs)))
+
+
+# ------------------------------------------------------------------ manual review (spec §9.3.1)
+@app.get("/api/projects/{pid}/review")
+def review_queue(pid: str):
+    _p(pid)
+    return pipeline.review_queue(pid)
+
+
+@app.post("/api/projects/{pid}/shots/{sid}/review")
+def review_shot(pid: str, sid: str, body: dict = Body(...)):
+    _p(pid)
+    if store.runtime(pid).get("running"):
+        raise HTTPException(409, "Agent 正在工作中，请稍候或先点击停止")
+    try:
+        rec = pipeline.human_review(pid, sid, body.get("decision", ""), attempt=body.get("attempt"),
+                                    reason=body.get("reason", ""), reviewer=body.get("reviewer", ""),
+                                    fix_request=body.get("fix_request", ""))
+    except KeyError:
+        raise HTTPException(404, "分镜不存在")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    started = False
+    if body.get("decision") == "fail" and body.get("regenerate"):
+        label, fn = ACTIONS["remediate_shot"]
+        started = orch.run_action(pid, label, lambda r: fn(r, shot_id=sid))
+    return {"ok": True, "record": rec, "regenerating": started}
 
 
 @app.post("/api/projects/{pid}/bgm")

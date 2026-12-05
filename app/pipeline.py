@@ -872,7 +872,8 @@ def review_all_shots(pid: str, ids: list[str] | None = None, *, check_audio: boo
                         "qa": vid_qa,
                     })
                     sx["attempts_video"] = atts
-                sx["v2_status"] = qa.v2_status_for(vid_qa)
+                if not _human_locked(sx):
+                    sx["v2_status"] = qa.v2_status_for(vid_qa)
 
     errs = _parallel(pid, targets, one, 3, progress, "全量分镜质检")
     p_after = store.get(pid)
@@ -908,6 +909,14 @@ def _apply_plan_extras(pid: str, sid: str, plan: dict, anchors: list[dict], refs
     return anchors, refs, shot_now
 
 
+def _with_human_request(shot: dict, q: dict) -> dict:
+    """Put a reviewer's repair request (spec §9.3.1) in front of the issues the rewriter reads."""
+    req = (shot.get("human_fix_request") or "").strip()
+    if not req:
+        return q
+    return {**q, "issues": [f"人工审核要求：{req}", *(q.get("issues") or [])]}
+
+
 def remediate_shot(pid: str, sid: str, *, num_candidates: int = 1, max_retries: int | None = None,
                    override_plan: dict | None = None) -> dict:
     """Remediate a single shot: supports multi-candidate side-by-side generation (e.g. S10)
@@ -930,6 +939,20 @@ def remediate_shot(pid: str, sid: str, *, num_candidates: int = 1, max_retries: 
 
     attempts = list(shot_now.get("attempts_video") or [])
     prev_qa = shot_now.get("qa_video") or shot_now.get("qa") or {"issues": ["画面需要优化提升"], "total_score": 0}
+
+    # Cheapest repair first (spec §4.1.1): a narration that names the change too early is fixed in
+    # the timeline, not by generating new video.
+    nt = prev_qa.get("narration_timing") or {}
+    if (override_plan is None and nt.get("verdict") == "too_early"
+            and (nt.get("fix_plan") or {}).get("option") in ("delay_narration", "move_to_next") and attempts):
+        fx = fix_narration_timing(pid, sid)
+        if (fx.get("applied") or {}).get("applied"):
+            cur = next((a for a in attempts if a.get("path") == shot_now.get("video")), None)
+            if cur and cur.get("qa"):
+                cur["qa"] = {**cur["qa"], "qa_version": f"{qa.QA_VERSION}-pre-timing-fix"}
+            res = _finalize_shot_selection(pid, sid, attempts, False)
+            res["timing_fix"] = fx
+            return res
 
     total_runs = max(num_candidates, 1)
     budget_stopped = False
@@ -955,6 +978,7 @@ def remediate_shot(pid: str, sid: str, *, num_candidates: int = 1, max_retries: 
             # use whichever verdict is newer: the last attempt's, or a later re-review of the chosen video
             last_q = (attempts[-1].get("qa") if attempts else None) or {}
             latest_fail_qa = prev_qa if float(prev_qa.get("ts") or 0) > float(last_q.get("ts") or 0) else (last_q or prev_qa)
+            latest_fail_qa = _with_human_request(shot_now, latest_fail_qa)
             plan = qa.diagnose_and_rewrite(pid, pp, {**shot_now, "_last_mode": attempts[-1].get("mode", "") if attempts else ""},
                                            latest_fail_qa, run_idx)
 
@@ -1071,7 +1095,7 @@ def _continue_retries(pid: str, sid: str, attempts: list[dict], remaining: int) 
             "_last_mode": attempts[-1].get("mode", ""),
         }
         try:
-            plan = qa.diagnose_and_rewrite(pid, pp, cur_state, latest_qa, step_idx + 1)
+            plan = qa.diagnose_and_rewrite(pid, pp, cur_state, _with_human_request(shot_now, latest_qa), step_idx + 1)
             gen_anchors, gen_refs, shot_now = _apply_plan_extras(pid, sid, plan, anchors, refs)
             pp = store.get(pid)
             cur_img_p = plan["image_prompt"]
@@ -1151,8 +1175,58 @@ def _continue_retries(pid: str, sid: str, attempts: list[dict], remaining: int) 
     return _finalize_shot_selection(pid, sid, attempts, budget_stopped)
 
 
+def rescore_stale_attempts(pid: str, sid: str, attempts: list[dict]) -> dict:
+    """Re-judge candidates whose QA came from older rules before any comparison (spec §5.4, R5).
+
+    The old verdict is kept in the attempt's ``qa_history``; nothing is overwritten silently.
+    Stops at the budget cap; candidates it could not re-judge are then left out of the
+    comparison by ``qa.pick_best_attempt`` (it compares current-version results only)."""
+    pdir = store.project_dir(pid)
+    s0 = settings.load()
+    threshold = float(s0.get("qa_threshold", 80))
+    pp = store.get(pid)
+    shot_now = next(x for x in pp["shots"] if x["id"] == sid)
+    anchors = [a for a in shot_anchors(pp, shot_now) if a.get("image")]
+    refs = [store.abspath(pid, a["image"]) for a in anchors]
+    names = [a["name"] for a in anchors]
+    done, skipped, stopped = [], [], False
+    for a in attempts:
+        q = a.get("qa") or {}
+        if q.get("qa_version") == qa.QA_VERSION:
+            continue
+        vp = pdir / (a.get("path") or "")
+        if not a.get("path") or not vp.exists():
+            skipped.append(a.get("attempt"))
+            continue
+        if stopped:
+            skipped.append(a.get("attempt"))
+            continue
+        view = {**shot_now, "image_prompt": a.get("image_prompt") or shot_now.get("image_prompt", ""),
+                "video_prompt": a.get("video_prompt") or shot_now.get("video_prompt", ""),
+                "video_has_voice": bool(a.get("video_has_voice"))}
+        try:
+            new_q = qa.evaluate_shot_video(pid, pp, view, vp, refs, names, threshold=threshold)
+        except qa.BudgetExceededError:
+            stopped = True
+            skipped.append(a.get("attempt"))
+            continue
+        hist = list(a.get("qa_history") or [])
+        if q:
+            hist.append({**q, "superseded_at": time.time()})
+        a["qa_history"] = hist
+        a["qa"] = new_q
+        done.append(a.get("attempt"))
+    if done:
+        with store.edit(pid) as px:
+            sx = next(x for x in px["shots"] if x["id"] == sid)
+            sx["attempts_video"] = attempts
+    return {"rescored": done, "skipped": skipped, "budget_stopped": stopped}
+
+
 def _finalize_shot_selection(pid: str, sid: str, attempts: list[dict], budget_stopped: bool) -> dict:
     pdir = store.project_dir(pid)
+    rs = rescore_stale_attempts(pid, sid, attempts)
+    budget_stopped = budget_stopped or rs["budget_stopped"]
     best = qa.pick_best_attempt(attempts, pdir)
     if not best:
         raise RuntimeError(f"{sid} 无有效候选版本")
@@ -1194,7 +1268,128 @@ def _finalize_shot_selection(pid: str, sid: str, attempts: list[dict], budget_st
         "score": bqa.get("total_score"),
         "passed": bqa.get("passed"),
         "v2_status": qa.v2_status_for(bqa, budget_stopped=budget_stopped),
+        "rescored": rs["rescored"],
     }
+
+
+def rescore_shot(pid: str, sid: str) -> dict:
+    """Re-judge a shot's stale candidates under the current QA rules and re-pick the best (no generation)."""
+    shot = next(x for x in store.get(pid)["shots"] if x["id"] == sid)
+    attempts = list(shot.get("attempts_video") or [])
+    if not attempts:
+        raise RuntimeError(f"{sid} 没有候选版本")
+    if _human_locked(shot):
+        return {"shot_id": sid, "skipped": "已有人工结论，未改动"}
+    return _finalize_shot_selection(pid, sid, attempts, False)
+
+
+# ====================================================================== narration timing (spec §4.1.1)
+def fix_narration_timing(pid: str, sid: str) -> dict:
+    """Check a state-change shot's narration timing and apply the cheapest repair that needs no
+    new video (delay the line, or move it to the next shot). Returns the before/after checks."""
+    from . import timing
+    shot = next(x for x in store.get(pid)["shots"] if x["id"] == sid)
+    before = timing.check_narration_timing(pid, shot)
+    out = {"shot_id": sid, "before": before}
+    if before.get("verdict") != "too_early":
+        out["action"] = "none"
+        return out
+    plan = before["fix_plan"]
+    out["applied"] = timing.apply_timing_fix(pid, sid, plan, before)
+    if plan["option"] in ("delay_narration", "move_to_next"):
+        shot2 = next(x for x in store.get(pid)["shots"] if x["id"] == sid)
+        out["after"] = timing.check_narration_timing(pid, shot2) if shot2.get("narration") else {
+            "applicable": False, "reason": "旁白已移到下一镜"}
+    return out
+
+
+# ====================================================================== manual review (spec §9.3.1)
+def _human_locked(shot: dict) -> bool:
+    """A human decision stands while the shot still uses the video that was decided on."""
+    hr = shot.get("human_review") or {}
+    return bool(hr) and hr.get("video") == shot.get("video") and shot.get("v2_status") in (qa.HUMAN_PASSED, "Failed", qa.SCRIPT_REVISION)
+
+
+def human_review(pid: str, sid: str, decision: str, *, attempt: int | None = None, reason: str = "",
+                 reviewer: str = "", fix_request: str = "") -> dict:
+    """Record a human verdict on a shot. AI scores are kept as they were.
+
+    decision: "pass" (optionally choosing which candidate to use), "fail" (optionally with a repair
+    request for the next generation) or "script_issue" (the script itself must change)."""
+    if decision not in ("pass", "fail", "script_issue"):
+        raise ValueError("decision 必须是 pass / fail / script_issue")
+    if not (reason or "").strip():
+        raise ValueError("请填写审核理由")
+    with store.edit(pid) as px:
+        sx = next((x for x in px["shots"] if x["id"] == sid), None)
+        if sx is None:
+            raise KeyError(sid)
+        before = sx.get("v2_status", "")
+        chosen = None
+        if decision == "pass" and attempt is not None:
+            chosen = next((a for a in sx.get("attempts_video") or [] if int(a.get("attempt", -1)) == int(attempt)), None)
+            if chosen is None:
+                raise ValueError(f"候选 {attempt} 不存在")
+            if not (store.project_dir(pid) / chosen["path"]).exists():
+                raise ValueError(f"候选 {attempt} 的视频文件不存在")
+            sx["video"] = chosen["path"]
+            for k in ("keyframe", "image_prompt", "video_prompt"):
+                if chosen.get(k):
+                    sx[k] = chosen[k]
+            if chosen.get("end_keyframe"):
+                sx["end_keyframe"] = chosen["end_keyframe"]
+            else:
+                sx.pop("end_keyframe", None)
+            sx["video_real"] = bool(chosen.get("video_real", True))
+            sx["video_has_voice"] = bool(chosen.get("video_has_voice", False))
+            sx["selected_source"] = chosen.get("source", "")
+            if chosen.get("qa"):
+                sx["qa_video"] = chosen["qa"]
+                sx["qa"] = chosen["qa"]
+            px["output"] = {**px.get("output", {}), "stale": True}
+        after = {"pass": qa.HUMAN_PASSED, "fail": "Failed", "script_issue": qa.SCRIPT_REVISION}[decision]
+        rec = {"ts": time.time(), "reviewer": (reviewer or "").strip() or "reviewer", "decision": decision,
+               "reason": reason.strip(), "status_before": before, "status_after": after, "video": sx.get("video", ""),
+               "attempt": (chosen or {}).get("attempt", attempt),
+               "ai_score": (sx.get("qa_video") or {}).get("total_score")}
+        if fix_request.strip():
+            rec["fix_request"] = fix_request.strip()
+            sx["human_fix_request"] = fix_request.strip()
+        sx.setdefault("review_log", []).append(rec)
+        sx["human_review"] = rec
+        sx["v2_status"] = after
+        return rec
+
+
+def review_queue(pid: str) -> dict:
+    """Everything the review screen needs: shots awaiting a person, plus counts for the report."""
+    p = store.get(pid)
+    items = []
+    for s in p["shots"]:
+        q = s.get("qa_video") or {}
+        if s.get("v2_status") not in ("Manual Review", qa.SCRIPT_REVISION) and not s.get("review_log"):
+            continue
+        reasons = list(q.get("review_reasons") or [])
+        if not reasons and s.get("v2_status") == "Manual Review":
+            sc = q.get("total_score")
+            reasons.append(f"最高分 {sc}/100，介于 65 与阈值之间" if sc is not None else "预算停止或无法判断")
+        items.append({
+            "id": s["id"], "status": s.get("v2_status"), "reasons": reasons, "video": s.get("video", ""),
+            "narration": s.get("narration", ""), "dialogue": s.get("dialogue", ""), "action": s.get("action", ""),
+            "qa": {k: q.get(k) for k in ("total_score", "passed", "hard_fail", "hard_fail_reasons", "issues", "qa_version",
+                                         "state_confirmation", "lip_sync", "narration_timing", "sampled_frames",
+                                         "frame_progression", "audio_check")},
+            "candidates": [{"attempt": a.get("attempt"), "source": a.get("source"), "path": a.get("path"),
+                            "mode": a.get("mode"), "score": (a.get("qa") or {}).get("total_score"),
+                            "hard_fail": (a.get("qa") or {}).get("hard_fail"),
+                            "qa_version": (a.get("qa") or {}).get("qa_version"),
+                            "in_use": a.get("path") == s.get("video")} for a in s.get("attempts_video") or []],
+            "review_log": s.get("review_log") or [],
+        })
+    sts = [s.get("v2_status") for s in p["shots"]]
+    return {"items": items, "counts": {"ai_passed": sts.count("QA Passed"), "human_passed": sts.count(qa.HUMAN_PASSED),
+                                       "manual_review": sts.count("Manual Review"), "failed": sts.count("Failed"),
+                                       "script_revision": sts.count(qa.SCRIPT_REVISION), "total": len(sts)}}
 
 
 # ====================================================================== 6. assemble
@@ -1224,11 +1419,13 @@ def assemble(pid: str, subtitles: bool | None = None, progress: Progress = _noop
         if shot.get("audio") and not shot.get("video_has_voice"):
             voices.append((store.abspath(pid, shot["audio"]), 0.2))
             dlg_len = shot.get("audio_len", 0)
+        narr_delay = 0.2 + (dlg_len + 0.2 if voices else 0)
+        if shot.get("narr_delay") is not None:          # set by the narration timing repair (spec §4.1.1)
+            narr_delay = max(narr_delay, float(shot["narr_delay"]))
         if shot.get("narr_audio"):
-            delay = 0.2 + (dlg_len + 0.2 if voices else 0)
-            voices.append((store.abspath(pid, shot["narr_audio"]), delay))
+            voices.append((store.abspath(pid, shot["narr_audio"]), narr_delay))
             narr_len = shot.get("narr_audio_len", 0)
-        dur = max(float(shot["duration"]), dlg_len + narr_len + 0.6)
+        dur = max(float(shot["duration"]), dlg_len + narr_len + 0.6, (narr_delay + narr_len + 0.4) if narr_len else 0)
         if shot.get("video_has_voice") and shot.get("video_real"):
             dur = max(dur, media.probe(src)["duration"])
         native_vol = 1.0 if shot.get("video_has_voice") else (0.3 if voices else 0.8)
@@ -1241,7 +1438,7 @@ def assemble(pid: str, subtitles: bool | None = None, progress: Progress = _noop
             srt_items.append((shot["dialogue"], cursor, end))
             cursor = end + 0.2
         if shot.get("narration"):
-            srt_items.append((shot["narration"], cursor if shot.get("dialogue") else 0.2, dur - 0.05))
+            srt_items.append((shot["narration"], max(cursor if shot.get("dialogue") else 0.2, narr_delay), dur - 0.05))
         if subtitles:
             for k, (txt, st_, en_) in enumerate(srt_items):
                 subs.append((media.subtitle_png(txt, size, d / f"sub_{shot['id']}_{k}.png"), st_, en_))
