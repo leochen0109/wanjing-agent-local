@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import mimetypes
 import os
 import threading
 import time
 from pathlib import Path
+
+mimetypes.add_type("image/webp", ".webp")
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse

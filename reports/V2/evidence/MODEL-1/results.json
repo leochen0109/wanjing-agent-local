@@ -1,0 +1,82 @@
+{
+  "run_id": "20261205-221238",
+  "project": "20261205-v2-lamp",
+  "models": [
+    "wan2.7-i2v",
+    "wan3.0-video"
+  ],
+  "started": 1796479958.8726711,
+  "spent_cny": 10.5,
+  "budget_cny": 40.0,
+  "items": [
+    {
+      "type": "portrait",
+      "shot": "S07",
+      "prompt": "镜头围绕小禾快速环绕拍摄。她将煤油灯放入透镜中央，双手紧握铁柄咬牙用力推动。巨大透镜开始缓缓旋转，一道强烈光束切破窗外黑暗。 镜头运动：环绕。",
+      "left_model": "wan2.7-i2v",
+      "clips": {
+        "wan2.7-i2v": {
+          "ok": true,
+          "file": "portrait_wan2.7-i2v.mp4",
+          "elapsed_s": 275.4,
+          "task_id": "9bb371c9-92f9-4089-8ca2-9fe4b76fba6c",
+          "est_cost_cny": 1.75
+        },
+        "wan3.0-video": {
+          "ok": true,
+          "file": "portrait_wan3.0-video.mp4",
+          "elapsed_s": 104.7,
+          "task_id": "ec34d50c-cdd7-4795-8486-de5e218c838f",
+          "est_cost_cny": 1.75
+        }
+      }
+    },
+    {
+      "type": "state_change",
+      "shot": "S01",
+      "prompt": "镜头缓慢向前推进。灯塔顶部光束快速旋转两圈后骤然熄灭，四周陷入纯粹黑暗。一道刺眼闪电瞬间劈开夜空照亮悬崖与巨浪，海浪持续猛烈拍打岩壁。 镜头运动：缓慢推进。",
+      "left_model": "wan2.7-i2v",
+      "clips": {
+        "wan2.7-i2v": {
+          "ok": true,
+          "file": "state_change_wan2.7-i2v.mp4",
+          "elapsed_s": 146.3,
+          "task_id": "965d1fc3-c781-4aad-8200-6d16d0ea9898",
+          "est_cost_cny": 1.75
+        },
+        "wan3.0-video": {
+          "ok": true,
+          "file": "state_change_wan3.0-video.mp4",
+          "elapsed_s": 117.4,
+          "task_id": "fcd4669d-30a8-4c4f-9ab0-5c805d73e6b3",
+          "est_cost_cny": 1.75
+        }
+      }
+    },
+    {
+      "type": "scenic",
+      "shot": "S03",
+      "prompt": "镜头缓慢向前推进。巨大黑色海浪翻卷白色泡沫将红色小渔船高高抛起又落下，渔船随波剧烈颠簸，径直冲向远处水面上的黑色暗礁群。 镜头运动：缓慢推进。",
+      "left_model": "wan2.7-i2v",
+      "clips": {
+        "wan2.7-i2v": {
+          "ok": true,
+          "file": "scenic_wan2.7-i2v.mp4",
+          "elapsed_s": 82.1,
+          "task_id": "65f09c94-0c19-4084-8c9f-acd3b07b1c2d",
+          "est_cost_cny": 1.75
+        },
+        "wan3.0-video": {
+          "ok": true,
+          "file": "scenic_wan3.0-video.mp4",
+          "elapsed_s": 100.7,
+          "task_id": "402ba037-34b1-49c2-9bf5-2d51d2d17da6",
+          "est_cost_cny": 1.75
+        }
+      }
+    }
+  ],
+  "choices": {},
+  "routes_applied": null,
+  "ended": 1796480785.4371219
+}

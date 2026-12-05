@@ -1,0 +1,21 @@
+{
+  "labels": 0,
+  "by_check": {
+    "l1": {
+      "flagged": 0,
+      "true_positive": 0,
+      "false_positive": 0,
+      "missed": 0,
+      "precision": null,
+      "recall": null,
+      "may_autofail": false
+    }
+  },
+  "state_models": {},
+  "overturned": [],
+  "gate": {
+    "min_labels": 20,
+    "min_precision": 0.8
+  },
+  "autofail_recommended": []
+}

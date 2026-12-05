@@ -1,0 +1,48 @@
+{
+  "output": {
+    "video": "render/final_223037.mp4",
+    "srt": "render/final_223037.srt",
+    "cover": "render/cover_223037.jpg",
+    "duration": 54.7,
+    "stale": false,
+    "made_at": 1796481068.7269578,
+    "real_shots": 12,
+    "shots": 12,
+    "resolution": "1920x1080",
+    "bgm": "ai",
+    "bgm_note": "",
+    "loudness": {
+      "lufs": -16.0,
+      "true_peak_db": -1.5,
+      "lra": 12.6
+    },
+    "video_track": 54.64,
+    "audio_track": 54.7,
+    "size_mb": 60.2
+  },
+  "ai_bgm": {
+    "path": "audio/bgm_1796479984842.wav",
+    "prompt": "[纯音乐，无人声，无旁白，无歌词，为一部短片配乐：暴风雨夜灯塔熄灭，十二岁孙女小禾冒雨点燃备用煤油灯，救下迷失的渔船。。整体情绪：剧情/灾难短片，紧张、温情、史诗感。配器克制、旋律简单、留出对白空间，32秒]",
+    "seconds": 62.13,
+    "requested": 60.61,
+    "segments": 2,
+    "vocal_check": [
+      {
+        "segment": 0,
+        "attempt": 0,
+        "checked": false,
+        "ok": null,
+        "reason": "HTTP 400"
+      },
+      {
+        "segment": 1,
+        "attempt": 0,
+        "checked": false,
+        "ok": null,
+        "reason": "HTTP 400"
+      }
+    ],
+    "model": "qwen-audio-3.1-tts-next",
+    "ts": 1796480049.969526
+  }
+}

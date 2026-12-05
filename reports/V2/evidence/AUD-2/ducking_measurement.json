@@ -1,0 +1,9 @@
+{
+  "bgm_file": "audio/bgm_1796479984842.wav",
+  "duck_expr": "1-0.6838*clip((t-1.70)/0.3,0,1)*clip((6.30-t)/0.3,0,1)",
+  "same_segment_unducked_db": -23.9,
+  "same_segment_ducked_db": -33.9,
+  "duck_attenuation_db": 10.0,
+  "non_voice_segment_db": -29.6,
+  "voice_vs_non_voice_drop_db": 4.3
+}

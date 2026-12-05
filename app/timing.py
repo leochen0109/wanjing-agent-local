@@ -198,11 +198,14 @@ def asr_words(pid: str | None, audio: Path) -> dict:
     url = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
     r = requests.post(url, headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                       json=body, timeout=90)
+    no_words = r.status_code == 400 and "ASR_RESPONSE_HAVE_NO_WORDS" in (r.text or "")
     if pid:
         qa.record_cost_and_call(pid, qa.UNIT_COST_CNY["asr"], {
             "ts": round(time.time(), 3), "request_type": "asr_words", "model": model,
-            "final_status": "succeeded" if r.status_code == 200 else "failed",
-            **({} if r.status_code == 200 else {"error_reason": r.text[:200]})})
+            "final_status": "succeeded" if (r.status_code == 200 or no_words) else "failed",
+            **({} if (r.status_code == 200 or no_words) else {"error_reason": r.text[:200]})})
+    if no_words:
+        return {"ok": True, "model": model, "text": "", "words": [], "no_speech": True}
     if r.status_code != 200:
         return {"ok": False, "reason": f"HTTP {r.status_code}", "model": model}
     out = r.json().get("output") or {}

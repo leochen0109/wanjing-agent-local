@@ -1,0 +1,21 @@
+{
+  "video": "render/final_223247.mp4",
+  "srt": "render/final_223247.srt",
+  "cover": "render/cover_223247.jpg",
+  "duration": 3.1,
+  "stale": false,
+  "made_at": 1796481169.130995,
+  "real_shots": 1,
+  "shots": 1,
+  "resolution": "1920x1080",
+  "bgm": "ambient-calm",
+  "bgm_note": "AI 配乐不可用，已降级为程序合成：配乐生成失败: Invalid API-key provided.",
+  "loudness": {
+    "lufs": -16.1,
+    "true_peak_db": -1.5,
+    "lra": 20.0
+  },
+  "video_track": 3.04,
+  "audio_track": 3.1,
+  "size_mb": 1.9
+}

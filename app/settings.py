@@ -86,7 +86,7 @@ DEFAULTS: dict = {
     "music_model": "qwen-audio-3.1-tts-next",
     "duck_db": 10.0,             # music drop while someone speaks (spec §7.2)
     "target_lufs": -16.0,
-    "target_true_peak": -1.0,
+    "target_true_peak": -1.5,    # -1.5 dBTP pre-AAC keeps encoded AAC true peak <= -1.0 dBTP (spec §7.2)
     "cover_budget_cny": 10.0,    # homepage cover candidates (spec §3)
     # shot type -> video model, set only after a blind comparison (spec §11); lip-sync shots stay on wan2.7-i2v
     "video_model_routes": {},

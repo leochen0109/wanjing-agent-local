@@ -1,0 +1,77 @@
+{
+  "http": [
+    {
+      "skill": "short_drama",
+      "url": "/static/assets/covers/short_drama.webp?v=11bd99cc",
+      "cover_alt": "短剧创作 — 2分钟1集，5秒抓住观众",
+      "status": 200,
+      "content_type": "image/webp",
+      "bytes": 92428
+    },
+    {
+      "skill": "movie",
+      "url": "/static/assets/covers/movie.webp?v=c322d883",
+      "cover_alt": "电影创作 — 让灵感开启，想象力登上银幕",
+      "status": 200,
+      "content_type": "image/webp",
+      "bytes": 49304
+    },
+    {
+      "skill": "news",
+      "url": "/static/assets/covers/news.webp?v=2c50ddab",
+      "cover_alt": "资讯播报 — 热点资讯，一键成片",
+      "status": 200,
+      "content_type": "image/webp",
+      "bytes": 42036
+    },
+    {
+      "skill": "product",
+      "url": "/static/assets/covers/product.webp?v=e7c7ad68",
+      "cover_alt": "商品种草 — 一眼心动，让好物自带说服力",
+      "status": 200,
+      "content_type": "image/webp",
+      "bytes": 83312
+    },
+    {
+      "skill": "app_promo",
+      "url": "/static/assets/covers/app_promo.webp?v=233ec9fb",
+      "cover_alt": "APP推广 — 亮点一镜呈现，下载快人一步",
+      "status": 200,
+      "content_type": "image/webp",
+      "bytes": 31282
+    },
+    {
+      "skill": "warm_story",
+      "url": "/static/assets/covers/warm_story.webp?v=0646d45d",
+      "cover_alt": "暖心故事 — 把平凡日常，拍成温柔微光",
+      "status": 200,
+      "content_type": "image/webp",
+      "bytes": 96400
+    },
+    {
+      "skill": "creative",
+      "url": "/static/assets/covers/creative.webp?v=593d0cb5",
+      "cover_alt": "创意美学 — 打破视觉边界，创造独特风格",
+      "status": 200,
+      "content_type": "image/webp",
+      "bytes": 40990
+    },
+    {
+      "skill": "showcase",
+      "url": "/static/assets/covers/showcase.webp?v=1df0d29d",
+      "cover_alt": "商品展示 — 质感特写，高级广告大片",
+      "status": 200,
+      "content_type": "image/webp",
+      "bytes": 41318
+    },
+    {
+      "skill": "mv",
+      "url": "/static/assets/covers/mv.webp?v=b539b805",
+      "cover_alt": "音乐MV — 画面随旋律起舞",
+      "status": 200,
+      "content_type": "image/webp",
+      "bytes": 89242
+    }
+  ],
+  "total_bytes": 566312
+}

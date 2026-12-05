@@ -1,0 +1,11 @@
+{
+  "video": "render/final_223037.mp4",
+  "video_track_s": 54.64,
+  "audio_track_s": 54.7,
+  "track_diff_s": 0.06,
+  "loudness": {
+    "lufs": -16.0,
+    "true_peak_db": -1.5,
+    "lra": 12.6
+  }
+}

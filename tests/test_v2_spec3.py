@@ -525,3 +525,16 @@ def test_run_production_records_cost_run(tmp_path):
     Runner(pid).run_production(from_step="assemble")
     cost_runs = store.get(pid).get("cost", {}).get("runs") or []
     assert len(cost_runs) == 1 and cost_runs[0]["label"] == "一键成片" and cost_runs[0]["status"] == "finished"
+
+
+def test_asr_no_words_means_vocal_free(tmp_path, monkeypatch):
+    wav = media.silent_wav(tmp_path / "inst.wav", 1.0)
+
+    class _Resp:
+        status_code = 400
+        text = '{"code":"CLIENT_ERROR","message":"ASR_RESPONSE_HAVE_NO_WORDS"}'
+
+    monkeypatch.setattr(settings, "load", lambda: {**settings.DEFAULTS, "dashscope_api_key": "sk-testkey1234567890"})
+    monkeypatch.setattr(timing.requests, "post", lambda *a, **k: _Resp())
+    r = timing.asr_words(None, wav)
+    assert r["ok"] is True and r["text"] == "" and r.get("no_speech") is True

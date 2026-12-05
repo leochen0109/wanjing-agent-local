@@ -1,0 +1,29 @@
+{
+  "interrupted_run": {
+    "id": "20261205-223249-afa2",
+    "status": "interrupted",
+    "done_items": [
+      "review:S01"
+    ]
+  },
+  "s02_reset_status": "Pending",
+  "resumed_run": {
+    "id": "20261205-223324-b2af",
+    "resume_of": "20261205-223249-afa2",
+    "params": {
+      "ids": [
+        "S02"
+      ]
+    },
+    "status": "done",
+    "result": {
+      "checked": 1,
+      "passed": [
+        "S01",
+        "S02"
+      ],
+      "needs_fix": [],
+      "errors": []
+    }
+  }
+}

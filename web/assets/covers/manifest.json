@@ -1,0 +1,265 @@
+{
+ "covers": {
+  "short_drama": {
+   "skill_id": "short_drama",
+   "file": "short_drama.webp",
+   "prompt": "雨夜小巷屋檐下，一位年轻女子回头望向身后撑伞的男子，两人之间保持一步距离，情绪张力，湿润的石板路反射暖色路灯光，背景虚化，没有任何招牌。电影级摄影，16:9 横构图，主体清晰，浅景深，柔和而有层次的光线，色彩克制统一，深色调基底，画面干净，高细节，真实质感",
+   "negative_prompt": "文字，汉字，英文字母，数字，招牌，标牌，广告牌，霓虹字，屏幕上的界面或文字，书本文字，包装标签，Logo，商标，水印，字幕，二维码，畸形手指，多余肢体，低清晰度，过曝",
+   "model": "wan2.7-image-pro",
+   "task_id": "e0b3fe69-4438-402d-8036-5453517e2273",
+   "mock": false,
+   "source_size": [
+    1664,
+    928
+   ],
+   "size": [
+    1280,
+    720
+   ],
+   "bytes": 92428,
+   "webp_quality": 82,
+   "sha256": "11bd99cc794f815cf90a130cfe0c9aa515f2199bdcba3bbfc844981b8578cca1",
+   "generated_at": 1796479958.8662188,
+   "text_check": {
+    "has_text": false,
+    "note": "",
+    "checked": true
+   },
+   "candidate": "short_drama_1796479958865_0.png",
+   "selected_by": "agent-provisional",
+   "selected_at": 1796480971.536746
+  },
+  "movie": {
+   "skill_id": "movie",
+   "file": "movie.webp",
+   "prompt": "黄昏时分辽阔荒原上，一名披斗篷的旅人背对镜头站在高处，远方是巨大的雪山与翻涌的云海，史诗感大场景，体积光穿过云层。电影级摄影，16:9 横构图，主体清晰，浅景深，柔和而有层次的光线，色彩克制统一，深色调基底，画面干净，高细节，真实质感",
+   "negative_prompt": "文字，汉字，英文字母，数字，招牌，标牌，广告牌，霓虹字，屏幕上的界面或文字，书本文字，包装标签，Logo，商标，水印，字幕，二维码，畸形手指，多余肢体，低清晰度，过曝",
+   "model": "wan2.7-image-pro",
+   "task_id": "fe84ec6e-ca81-4e4a-8cef-cdab2a17519c",
+   "mock": false,
+   "source_size": [
+    1664,
+    928
+   ],
+   "size": [
+    1280,
+    720
+   ],
+   "bytes": 49304,
+   "webp_quality": 82,
+   "sha256": "c322d88346d924bd9a23f107464a03cb39f82f12211712a21d92101e19a02ead",
+   "generated_at": 1796480061.802565,
+   "text_check": {
+    "has_text": false,
+    "note": "",
+    "checked": true
+   },
+   "candidate": "movie_1796480061802_0.png",
+   "selected_by": "agent-provisional",
+   "selected_at": 1796480971.880765
+  },
+  "news": {
+   "skill_id": "news",
+   "file": "news.webp",
+   "prompt": "现代新闻演播室的空镜，弧形主播台与冷蓝色环境光，背后巨大的弧形屏幕只显示抽象的地球与光线，无任何文字或数字，专业广播质感。电影级摄影，16:9 横构图，主体清晰，浅景深，柔和而有层次的光线，色彩克制统一，深色调基底，画面干净，高细节，真实质感",
+   "negative_prompt": "文字，汉字，英文字母，数字，招牌，标牌，广告牌，霓虹字，屏幕上的界面或文字，书本文字，包装标签，Logo，商标，水印，字幕，二维码，畸形手指，多余肢体，低清晰度，过曝",
+   "model": "wan2.7-image-pro",
+   "task_id": "f98f731c-f2bf-47cb-bf5f-05201b80c4ad",
+   "mock": false,
+   "source_size": [
+    1664,
+    928
+   ],
+   "size": [
+    1280,
+    720
+   ],
+   "bytes": 42036,
+   "webp_quality": 82,
+   "sha256": "2c50ddabbe8833c42ba384b6b55931e974047164afdacf0c4c5aa1bd42f83f24",
+   "generated_at": 1796480157.111482,
+   "text_check": {
+    "has_text": false,
+    "note": "",
+    "checked": true
+   },
+   "candidate": "news_1796480157111_0.png",
+   "selected_by": "agent-provisional",
+   "selected_at": 1796480972.2187898
+  },
+  "product": {
+   "skill_id": "product",
+   "file": "product.webp",
+   "prompt": "清晨窗边的木质桌面，一杯拿铁、一台无标识的复古相机和一束干花，柔和自然光，生活方式摄影，温暖奶油色调，所有物品都没有标签和文字。电影级摄影，16:9 横构图，主体清晰，浅景深，柔和而有层次的光线，色彩克制统一，深色调基底，画面干净，高细节，真实质感",
+   "negative_prompt": "文字，汉字，英文字母，数字，招牌，标牌，广告牌，霓虹字，屏幕上的界面或文字，书本文字，包装标签，Logo，商标，水印，字幕，二维码，畸形手指，多余肢体，低清晰度，过曝",
+   "model": "wan2.7-image-pro",
+   "task_id": "77047c75-b16c-4996-bbff-078674b1edd7",
+   "mock": false,
+   "source_size": [
+    1664,
+    928
+   ],
+   "size": [
+    1280,
+    720
+   ],
+   "bytes": 83312,
+   "webp_quality": 82,
+   "sha256": "e7c7ad68b14f497424bee36180ff88f9c5bc0d02761332ac0fa14cdbd6157a3f",
+   "generated_at": 1796480255.6882646,
+   "text_check": {
+    "has_text": false,
+    "note": "",
+    "checked": true
+   },
+   "candidate": "product_1796480255687_0.png",
+   "selected_by": "agent-provisional",
+   "selected_at": 1796480972.5958927
+  },
+  "app_promo": {
+   "skill_id": "app_promo",
+   "file": "app_promo.webp",
+   "prompt": "一只手握着一部无边框手机，屏幕只显示柔和流动的彩色渐变光，没有界面元素，手机周围环绕发光的抽象粒子与光带，深色背景，科技感产品广告。电影级摄影，16:9 横构图，主体清晰，浅景深，柔和而有层次的光线，色彩克制统一，深色调基底，画面干净，高细节，真实质感",
+   "negative_prompt": "文字，汉字，英文字母，数字，招牌，标牌，广告牌，霓虹字，屏幕上的界面或文字，书本文字，包装标签，Logo，商标，水印，字幕，二维码，畸形手指，多余肢体，低清晰度，过曝",
+   "model": "wan2.7-image-pro",
+   "task_id": "7814566c-ad8e-4e80-ac8c-500b14cfe8e0",
+   "mock": false,
+   "source_size": [
+    1664,
+    928
+   ],
+   "size": [
+    1280,
+    720
+   ],
+   "bytes": 31282,
+   "webp_quality": 82,
+   "sha256": "233ec9fb5912634040104981d9dc34865516f8d417af07661e561a076274e1a6",
+   "generated_at": 1796480364.675967,
+   "text_check": {
+    "has_text": false,
+    "note": "",
+    "checked": true
+   },
+   "candidate": "app_promo_1796480364675_0.png",
+   "selected_by": "agent-provisional",
+   "selected_at": 1796480972.8998947
+  },
+  "warm_story": {
+   "skill_id": "warm_story",
+   "file": "warm_story.webp",
+   "prompt": "夏日傍晚的老街窗边，祖母与小孙女一起剥豆子，夕阳暖光从木窗照进来，胶片颗粒感，怀旧温暖色调。电影级摄影，16:9 横构图，主体清晰，浅景深，柔和而有层次的光线，色彩克制统一，深色调基底，画面干净，高细节，真实质感",
+   "negative_prompt": "文字，汉字，英文字母，数字，招牌，标牌，广告牌，霓虹字，屏幕上的界面或文字，书本文字，包装标签，Logo，商标，水印，字幕，二维码，畸形手指，多余肢体，低清晰度，过曝",
+   "model": "wan2.7-image-pro",
+   "task_id": "22fe24b9-29c5-43a7-97ff-21ba4c58c09f",
+   "mock": false,
+   "source_size": [
+    1664,
+    928
+   ],
+   "size": [
+    1280,
+    720
+   ],
+   "bytes": 96400,
+   "webp_quality": 82,
+   "sha256": "0646d45d56ca8d9d28f20d2f33e7e2d7a9b154e4f58de522f1dfc3588907fcc8",
+   "generated_at": 1796480536.6156116,
+   "text_check": {
+    "has_text": false,
+    "note": "画面中未发现任何可读或乱码的文字、字母、数字、招牌字样、Logo、商标或水印。",
+    "checked": true
+   },
+   "candidate": "warm_story_1796480536614_0.png",
+   "selected_by": "agent-provisional",
+   "selected_at": 1796480973.3194149
+  },
+  "creative": {
+   "skill_id": "creative",
+   "file": "creative.webp",
+   "prompt": "东方水墨意境的超现实画面，一叶小舟漂浮在云海之上，远山如墨染，一只白鹤掠过，留白构图，淡雅青灰与一点朱红。电影级摄影，16:9 横构图，主体清晰，浅景深，柔和而有层次的光线，色彩克制统一，深色调基底，画面干净，高细节，真实质感",
+   "negative_prompt": "文字，汉字，英文字母，数字，招牌，标牌，广告牌，霓虹字，屏幕上的界面或文字，书本文字，包装标签，Logo，商标，水印，字幕，二维码，畸形手指，多余肢体，低清晰度，过曝",
+   "model": "wan2.7-image-pro",
+   "task_id": "553590cd-8c05-4e39-b8c0-1bd218b71e14",
+   "mock": false,
+   "source_size": [
+    1664,
+    928
+   ],
+   "size": [
+    1280,
+    720
+   ],
+   "bytes": 40990,
+   "webp_quality": 82,
+   "sha256": "593d0cb5b2c52a299d3933116b56d2d89a3bb21fff9f98ed1c8916e8dc0b1e1c",
+   "generated_at": 1796480635.7172358,
+   "text_check": {
+    "has_text": false,
+    "note": "",
+    "checked": true
+   },
+   "candidate": "creative_1796480635716_0.png",
+   "selected_by": "agent-provisional",
+   "selected_at": 1796480973.6839087
+  },
+  "showcase": {
+   "skill_id": "showcase",
+   "file": "showcase.webp",
+   "prompt": "高端静物棚拍，一瓶无标签的琥珀色香水立在黑色石材台面上，侧逆光勾勒玻璃轮廓，水珠细节，微距质感，奢华广告摄影。电影级摄影，16:9 横构图，主体清晰，浅景深，柔和而有层次的光线，色彩克制统一，深色调基底，画面干净，高细节，真实质感",
+   "negative_prompt": "文字，汉字，英文字母，数字，招牌，标牌，广告牌，霓虹字，屏幕上的界面或文字，书本文字，包装标签，Logo，商标，水印，字幕，二维码，畸形手指，多余肢体，低清晰度，过曝",
+   "model": "wan2.7-image-pro",
+   "task_id": "86a633b1-de06-43d8-a97f-8f1b2a39fb28",
+   "mock": false,
+   "source_size": [
+    1664,
+    928
+   ],
+   "size": [
+    1280,
+    720
+   ],
+   "bytes": 41318,
+   "webp_quality": 82,
+   "sha256": "1df0d29d3078fd58e9a677939042fc2b295aeacc07ed066a761ae7015cf35f54",
+   "generated_at": 1796480730.7313292,
+   "text_check": {
+    "has_text": false,
+    "note": "画面中无任何可读或乱码的文字、字母、数字、招牌字样、Logo、商标或水印。",
+    "checked": true
+   },
+   "candidate": "showcase_1796480730730_0.png",
+   "selected_by": "agent-provisional",
+   "selected_at": 1796480974.0049298
+  },
+  "mv": {
+   "skill_id": "mv",
+   "file": "mv.webp",
+   "prompt": "夜晚海边，一位歌手的剪影站在礁石上，身后是满天星河与发光的海浪，蓝紫色调，强烈氛围感，音乐电影质感。电影级摄影，16:9 横构图，主体清晰，浅景深，柔和而有层次的光线，色彩克制统一，深色调基底，画面干净，高细节，真实质感",
+   "negative_prompt": "文字，汉字，英文字母，数字，招牌，标牌，广告牌，霓虹字，屏幕上的界面或文字，书本文字，包装标签，Logo，商标，水印，字幕，二维码，畸形手指，多余肢体，低清晰度，过曝",
+   "model": "wan2.7-image-pro",
+   "task_id": "068780b8-5165-4723-9856-be97b6ef70f7",
+   "mock": false,
+   "source_size": [
+    1664,
+    928
+   ],
+   "size": [
+    1280,
+    720
+   ],
+   "bytes": 89242,
+   "webp_quality": 82,
+   "sha256": "b539b805852e1f8ccce48ac9277a9a30e45e12ff56364661b6df18a168f2686d",
+   "generated_at": 1796480830.829811,
+   "text_check": {
+    "has_text": false,
+    "note": "画面中未发现任何可读或乱码的文字、字母、数字、招牌字样、Logo、商标或水印。",
+    "checked": true
+   },
+   "candidate": "mv_1796480830829_0.png",
+   "selected_by": "agent-provisional",
+   "selected_at": 1796480974.4394083
+  }
+ }
+}

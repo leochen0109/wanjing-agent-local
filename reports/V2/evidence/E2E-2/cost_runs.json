@@ -1,0 +1,17 @@
+{
+  "spent_cny": 27.88,
+  "limit_cny": 500.0,
+  "calls": 53,
+  "runs": [
+    {
+      "label": "一键成片",
+      "cap_cny": 60.0,
+      "start_spent": 0.0,
+      "started_at": 1796480102.937502,
+      "ended_at": 1796480779.9622643,
+      "end_spent": 27.88,
+      "used_cny": 27.88,
+      "status": "finished"
+    }
+  ]
+}

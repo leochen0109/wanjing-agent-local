@@ -1,0 +1,21 @@
+{
+  "video": "render/final_222535.mp4",
+  "srt": "render/final_222535.srt",
+  "cover": "render/cover_222535.jpg",
+  "duration": 29.0,
+  "stale": false,
+  "made_at": 1796480779.9543107,
+  "real_shots": 7,
+  "shots": 7,
+  "resolution": "1920x1080",
+  "bgm": "ai",
+  "bgm_note": "",
+  "loudness": {
+    "lufs": -16.0,
+    "true_peak_db": -1.0,
+    "lra": 7.5
+  },
+  "video_track": 28.96,
+  "audio_track": 29.0,
+  "size_mb": 26.7
+}
