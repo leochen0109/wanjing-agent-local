@@ -1,0 +1,311 @@
+"use client";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import React, { useMemo, useState } from "react";
+import { Chart, agentHex, base, heatInk } from "@/components/Chart";
+import { Agent, Card, Empty, ErrorBox, Icon, Kpi, Loading, Origin, PageHead, Score, Status, Tabs, Toast, Verdict } from "@/components/ui";
+import { api, ago, fx, pct, secs, setQuery, usd, useApi, useQuery } from "@/lib/api";
+
+export default function Benchmarks() {
+  const q = useQuery();
+  const id = q.get("id");
+  const runs = useApi<any[]>("/benchmarks", (d) => (d?.some((r) => r.status === "running" || r.status === "pending") ? 1500 : 10000));
+  if (runs.error) return <ErrorBox error={runs.error} />;
+  if (!runs.data || !q.ready) return <Loading />;
+  return id ? <RunDetail id={id} /> : <Compare runs={runs.data} ids={q.get("ids")} />;
+}
+
+function pickDefault(runs: any[]): string[] {
+  const done = runs.filter((r) => r.status === "done");
+  if (!done.length) return [];
+  const dv = done[0].dataset_version_id; // newest first
+  const latest: Record<string, any> = {};
+  for (const r of done.filter((r) => r.dataset_version_id === dv)) if (!latest[r.label]) latest[r.label] = r;
+  const order = ["V1", "V2", "V3", "REAL"];
+  return Object.values(latest).sort((a: any, b: any) => order.indexOf(a.label) - order.indexOf(b.label)).map((r: any) => r.id);
+}
+
+function Compare({ runs, ids }: { runs: any[]; ids: string | null }) {
+  const router = useRouter();
+  const sel = ids ? ids.split(",") : pickDefault(runs);
+  const cmp = useApi<any>(sel.length ? `/benchmarks/compare?ids=${sel.join(",")}` : null);
+  const [only, setOnly] = useState<"all" | "diff" | "regress">("diff");
+  const toggle = (rid: string) => {
+    const n = sel.includes(rid) ? sel.filter((x) => x !== rid) : [...sel, rid];
+    setQuery({ ids: n.join(",") || null }, true);
+  };
+  const c = cmp.data;
+  const labels: string[] = c?.labels || [];
+  const R = c?.runs || [];
+  const cats: string[] = useMemo(() => [...new Set<string>(R.flatMap((r: any) => Object.keys(r.metrics?.category_success || {})))].sort(), [R]);
+  const rows = useMemo(() => {
+    if (!c) return [];
+    return c.tasks.filter((t: any) => {
+      const v = labels.map((l) => t.scores[l]?.success);
+      if (only === "diff") return new Set(v.filter((x) => x !== undefined)).size > 1;
+      if (only === "regress") return v.some((x, i) => i > 0 && v[i - 1] === true && x === false);
+      return true;
+    });
+  }, [c, only, labels]);
+
+  return (
+    <div className="fade-in">
+      <PageHead title="Benchmark Comparison" sub="Agent versions on the same frozen dataset, rubric, judges and scoring version. Differences are attributable to the agent." right={<Link className="btn" href="/datasets/">Run a new benchmark</Link>} />
+
+      <Card title="Runs" sub="Tick runs to compare (default: latest run of each version on the newest dataset version)" pad={false}>
+        <div className="max-h-[220px] overflow-auto scroll-thin mt-2">
+          <table className="tbl">
+            <thead><tr><th></th><th>Run</th><th>Agent</th><th>Dataset</th><th>Status</th><th>Success</th><th>Quality</th><th>Regression</th><th>Versions</th><th>When</th></tr></thead>
+            <tbody>
+              {runs.map((r) => (
+                <tr key={r.id} className="click" onClick={() => router.push(`/benchmarks/?id=${r.id}`)}>
+                  <td onClick={(e) => e.stopPropagation()}><input type="checkbox" disabled={r.status !== "done"} checked={sel.includes(r.id)} onChange={() => toggle(r.id)} /></td>
+                  <td className="font-medium">{r.name}</td>
+                  <td><Agent label={r.label} keyName={r.agent_key} /></td>
+                  <td className="mono text-[11.5px] faint">{r.dataset_version_id.slice(-6)}</td>
+                  <td>{r.status === "running" ? <Progress p={r.progress} /> : <Status s={r.status} />}</td>
+                  <td className="num">{pct(r.metrics?.success_rate)}</td>
+                  <td className="num">{fx(r.metrics?.avg_quality)}</td>
+                  <td className="num" style={{ color: r.metrics?.regression_rate ? "var(--bad)" : undefined }}>{r.metrics?.regression_rate === undefined ? "–" : pct(r.metrics.regression_rate)}</td>
+                  <td className="mono text-[11px] faint">{r.rubric_version} · {r.judge_version} · {r.scoring_version}</td>
+                  <td className="faint text-[12px]">{ago(r.created_at)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {!runs.length && <Empty>No benchmark runs yet. Seed data or run one from the Dataset Manager.</Empty>}
+        </div>
+      </Card>
+
+      {!sel.length ? null : !c ? <Loading /> : (
+        <>
+          <div className="grid gap-3 mt-3" style={{ gridTemplateColumns: `repeat(${Math.max(1, R.length)}, minmax(0, 1fr))` }}>
+            {R.map((r: any) => (
+              <div key={r.id} className="card p-4">
+                <div className="flex items-center gap-2"><Agent label={r.label} /><span className="faint text-[12px] truncate">{r.name}</span><Link href={`/benchmarks/?id=${r.id}`} className="ml-auto faint text-[12px] hover:underline">details →</Link></div>
+                <div className="grid grid-cols-3 gap-2 mt-3">
+                  <Metric l="Success" v={pct(r.metrics.success_rate, 1)} />
+                  <Metric l="Quality" v={fx(r.metrics.avg_quality)} />
+                  <Metric l="Hard pass" v={pct(r.metrics.hard_pass_rate, 0)} />
+                  <Metric l="Latency" v={secs(r.metrics.avg_latency_s)} />
+                  <Metric l="Cost / task" v={usd(r.metrics.cost_per_task_usd)} />
+                  <Metric l="Regression" v={r.metrics.regression_rate === undefined ? "–" : pct(r.metrics.regression_rate)} bad={!!r.metrics.regression_rate} />
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-3 mt-3">
+            <Card title="Version metrics" sub="Higher is better · same dataset, rubric, judges">
+              <Chart height={260} option={(t) => {
+                const b = base(t);
+                const ms: [string, string][] = [["success_rate", "Success rate"], ["hard_pass_rate", "Hard-constraint pass"], ["avg_quality", "Avg quality"]];
+                return {
+                  ...b, legend: { ...b.legend, data: labels },
+                  tooltip: { ...b.tooltip, trigger: "axis", axisPointer: { type: "shadow" }, valueFormatter: (v: number) => pct(v) },
+                  xAxis: { type: "category", data: ms.map((m) => m[1]), ...b.axis },
+                  yAxis: { type: "value", min: 0, max: 1, ...b.axis, axisLabel: { ...b.axis.axisLabel, formatter: (v: number) => `${v * 100}%` } },
+                  series: R.map((r: any) => ({ name: r.label, type: "bar", barGap: "8%", barMaxWidth: 26, itemStyle: { color: agentHex(t, r.label), borderRadius: [4, 4, 0, 0], borderColor: t.panel, borderWidth: 1 },
+                    data: ms.map((m) => r.metrics[m[0]]), label: { show: R.length <= 3, position: "top", fontSize: 10.5, color: t["ink-2"], formatter: (p: any) => pct(p.value, 0) } })),
+                };
+              }} />
+            </Card>
+            <Card title="Version trend" sub="Success rate across releases (all runs on this dataset version)">
+              <Chart height={260} onClick={(p) => p.data?.id && router.push(`/benchmarks/?id=${p.data.id}`)} option={(t) => {
+                const b = base(t);
+                const dv = R[0]?.dataset_version_id;
+                const hist = runs.filter((r) => r.status === "done" && r.dataset_version_id === dv).slice().reverse();
+                return {
+                  ...b, tooltip: { ...b.tooltip, trigger: "axis", valueFormatter: (v: number) => pct(v) }, legend: { ...b.legend, data: ["Success rate", "Regression rate"] },
+                  xAxis: { type: "category", data: hist.map((r) => `${r.label}\n${new Date(r.created_at * 1000).toLocaleDateString()}`), ...b.axis },
+                  yAxis: { type: "value", min: 0, max: 1, ...b.axis, axisLabel: { ...b.axis.axisLabel, formatter: (v: number) => `${v * 100}%` } },
+                  series: [
+                    { name: "Success rate", type: "line", data: hist.map((r) => ({ value: r.metrics.success_rate, id: r.id })), lineStyle: { width: 2, color: t.s1 }, itemStyle: { color: t.s1 }, symbolSize: 9 },
+                    { name: "Regression rate", type: "line", data: hist.map((r) => ({ value: r.metrics.regression_rate ?? null, id: r.id })), lineStyle: { width: 2, color: t.bad, type: "dashed" }, itemStyle: { color: t.bad }, symbolSize: 8 },
+                  ],
+                };
+              }} />
+            </Card>
+            <Card title="Category × version" sub="Success rate per task category · click a cell for its executions">
+              <Chart height={Math.max(220, cats.length * 34 + 60)} onClick={(p) => router.push(`/failures/?agent=${labels[p.value[0]]}`)} option={(t) => {
+                const b = base(t);
+                const data: any[] = [];
+                R.forEach((r: any, i: number) => cats.forEach((cname, j) => {
+                  const v = r.metrics.category_success?.[cname];
+                  if (v !== undefined) data.push({ value: [i, j, v, r.metrics.category_counts?.[cname]], label: { color: heatInk(t, v) } });
+                }));
+                return {
+                  ...b, grid: { ...b.grid, top: 8, bottom: 40 },
+                  tooltip: { ...b.tooltip, formatter: (p: any) => `${labels[p.value[0]]} · ${cats[p.value[1]]}<br/><b>${pct(p.value[2], 0)}</b> success (${p.value[3]} tasks)` },
+                  xAxis: { type: "category", data: labels, ...b.axis, splitArea: { show: false } },
+                  yAxis: { type: "category", data: cats, ...b.axis },
+                  visualMap: { min: 0, max: 1, dimension: 2, orient: "horizontal", left: "center", bottom: 0, itemWidth: 10, itemHeight: 120, text: ["100%", "0%"], textStyle: { color: t["ink-2"], fontSize: 11 },
+                    inRange: { color: [t["seq-0"], t["seq-1"], t["seq-2"], t["seq-3"], t["seq-4"]] } },
+                  series: [{ type: "heatmap", data, itemStyle: { borderColor: t.panel, borderWidth: 2, borderRadius: 4 },
+                    label: { show: true, formatter: (p: any) => pct(p.value[2], 0), fontSize: 11 } }],
+                };
+              }} />
+            </Card>
+            <Card title="Quality vs cost" sub="One point per version · bubble size = average latency">
+              <Chart height={Math.max(220, cats.length * 34 + 60)} onClick={(p) => p.data?.[3] && router.push(`/benchmarks/?id=${p.data[3]}`)} option={(t) => {
+                const b = base(t);
+                return {
+                  ...b, grid: { ...b.grid, top: 30, right: 30 }, legend: { ...b.legend, data: labels },
+                  tooltip: { ...b.tooltip, trigger: "item", formatter: (p: any) => `${p.seriesName}<br/>quality ${fx(p.data[1])} · cost ${usd(p.data[0])} / task<br/>latency ${secs(p.data[2])} · success ${pct(p.data[4])}` },
+                  xAxis: { type: "value", name: "cost per task (USD)", nameLocation: "middle", nameGap: 26, ...b.axis, scale: true },
+                  yAxis: { type: "value", name: "avg quality", min: 0, max: 1, ...b.axis },
+                  series: R.map((r: any, i: number) => ({
+                    name: r.label, type: "scatter",
+                    itemStyle: { color: agentHex(t, r.label), opacity: 0.7, borderColor: t.panel, borderWidth: 2 },
+                    symbolSize: (d: any) => 14 + Math.min(30, (d[2] || 0) / 2),
+                    label: { show: true, position: (["right", "left", "top", "bottom"] as const)[i % 4], formatter: r.label, color: t.ink, fontSize: 11 },
+                    data: [[r.metrics.cost_per_task_usd, r.metrics.avg_quality, r.metrics.avg_latency_s, r.id, r.metrics.success_rate]],
+                  })),
+                };
+              }} />
+            </Card>
+          </div>
+
+          <Card className="mt-3" pad={false} title="Per-task score differences" sub="Regressions are tasks that passed on the previous version and fail on the next"
+            right={<Tabs value={only} onChange={setOnly} items={[["diff", "Changed"], ["regress", "Regressions"], ["all", "All"]]} />}>
+            <div className="overflow-auto scroll-thin max-h-[520px] mt-2">
+              <table className="tbl">
+                <thead><tr><th>Task</th><th>Category</th><th>Split</th>{labels.map((l) => <th key={l}><Agent label={l} /></th>)}</tr></thead>
+                <tbody>
+                  {rows.map((t: any) => (
+                    <tr key={t.task_id}>
+                      <td className="max-w-[360px] truncate" title={t.title}>{t.title}</td>
+                      <td className="text-[12.5px] muted">{t.subcategory}</td>
+                      <td><span className="tag">{t.split}</span></td>
+                      {labels.map((l, i) => {
+                        const s = t.scores[l];
+                        const prev = i > 0 ? t.scores[labels[i - 1]] : null;
+                        const reg = prev && prev.success && s && !s.success;
+                        return (
+                          <td key={l} style={reg ? { background: "var(--bad-soft)" } : undefined}>
+                            {s ? (
+                              <Link href={`/executions/?id=${s.execution_id}`} className="flex items-center gap-2">
+                                <Verdict success={s.success} small /><span className="num text-[12.5px]">{fx(s.score)}</span>
+                                {reg && <span className="text-[11px] font-semibold" style={{ color: "var(--bad)" }}>regressed</span>}
+                                {!s.success && !reg && <span className="faint text-[11px] truncate max-w-[120px]">{s.failure_category}</span>}
+                              </Link>
+                            ) : <span className="faint">–</span>}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {!rows.length && <Empty>No tasks in this view.</Empty>}
+            </div>
+          </Card>
+        </>
+      )}
+    </div>
+  );
+}
+
+function Metric({ l, v, bad }: { l: string; v: React.ReactNode; bad?: boolean }) {
+  return <div><div className="text-[11px] faint">{l}</div><div className="text-[16px] font-semibold num" style={{ color: bad ? "var(--bad)" : undefined }}>{v}</div></div>;
+}
+
+function Progress({ p }: { p: any }) {
+  const f = p?.total ? p.done / p.total : 0;
+  return (
+    <span className="inline-flex items-center gap-2 text-[12px]">
+      <Icon k="run" className="spin" size={12} />
+      <span className="w-20 h-1.5 rounded-full" style={{ background: "var(--line)" }}><span className="block h-full rounded-full" style={{ width: `${f * 100}%`, background: "var(--accent)" }} /></span>
+      <span className="num faint">{p?.done ?? 0}/{p?.total ?? "?"}</span>
+    </span>
+  );
+}
+
+function RunDetail({ id }: { id: string }) {
+  const router = useRouter();
+  const { data: r, error } = useApi<any>(`/benchmarks/${id}`, (d) => (d && (d.status === "running" || d.status === "pending") ? 1500 : false));
+  const [toast, setToast] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  if (error) return <ErrorBox error={error} />;
+  if (!r) return <Loading />;
+  const m = r.metrics || {};
+  async function suggest() {
+    setBusy(true);
+    try {
+      const recs = await api<any[]>("/improvements/suggest", { body: { benchmark_run_id: id } });
+      setToast(`${recs.length} improvement proposal(s) created.`);
+      router.push("/improvements/");
+    } catch (e: any) { setToast(e.message); } finally { setBusy(false); }
+  }
+  const fails = Object.entries<number>(m.failure_categories || {});
+  return (
+    <div className="fade-in">
+      <div className="text-[12.5px] mb-1"><Link href="/benchmarks/" className="muted hover:underline">Benchmarks</Link><span className="faint"> / {r.id}</span></div>
+      <PageHead title={r.name} sub={<span className="flex flex-wrap items-center gap-2"><Agent label={r.agent.label} /><span className="mono faint text-[12px]">{r.agent.key}</span>
+        <Status s={r.status} /><span className="tag mono">dataset v{r.dataset_version.version} ({r.dataset_version.status})</span>
+        <span className="tag mono">{r.rubric_version}</span><span className="tag mono">{r.judge_version}</span><span className="tag mono">{r.scoring_version}</span><span className="tag">splits: {r.splits.join(", ")}</span></span>}
+        right={<>
+          {r.baseline_run_id && <Link className="btn" href={`/benchmarks/?ids=${r.baseline_run_id},${r.id}`}>Compare with baseline</Link>}
+          <button className="btn btn-primary" disabled={busy || r.status !== "done"} onClick={suggest}>Suggest improvements</button>
+        </>} />
+      {r.status !== "done" && <div className="card p-4 mb-3 flex items-center gap-3"><Progress p={r.progress} /><span className="faint text-[13px]">Executing and scoring every sample…</span></div>}
+      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+        <Kpi label="Success rate" value={pct(m.success_rate)} />
+        <Kpi label="Avg quality" value={fx(m.avg_quality)} />
+        <Kpi label="Hard-constraint pass" value={pct(m.hard_pass_rate)} />
+        <Kpi label="Avg latency" value={secs(m.avg_latency_s)} />
+        <Kpi label="Cost per task" value={usd(m.cost_per_task_usd)} />
+        <Kpi label="Regression rate" value={m.regression_rate === undefined ? "–" : pct(m.regression_rate)} tone={m.regression_rate ? "bad" : undefined}
+          sub={m.regressed_tasks ? `${m.regressed_tasks.length} regressed · ${m.improved_tasks.length} improved` : "no baseline"} />
+      </div>
+      <div className="grid grid-cols-1 xl:grid-cols-3 gap-3 mt-3">
+        <Card title="By split" sub="hidden = held-out test">
+          <Chart height={200} option={(t) => {
+            const b = base(t); const e = Object.entries<number>(m.by_split || {});
+            return { ...b, grid: { ...b.grid, top: 8 }, tooltip: { ...b.tooltip, trigger: "item", valueFormatter: (v: number) => pct(v) },
+              xAxis: { type: "category", data: e.map((x) => x[0]), ...b.axis }, yAxis: { type: "value", min: 0, max: 1, ...b.axis, axisLabel: { ...b.axis.axisLabel, formatter: (v: number) => `${v * 100}%` } },
+              series: [{ type: "bar", data: e.map((x) => x[1]), barWidth: 28, itemStyle: { color: agentHex(t, r.agent.label), borderRadius: [4, 4, 0, 0] }, label: { show: true, position: "top", formatter: (p: any) => pct(p.value, 0), color: t["ink-2"], fontSize: 11 } }] };
+          }} />
+        </Card>
+        <Card title="By difficulty">
+          <Chart height={200} option={(t) => {
+            const b = base(t); const e = ["easy", "medium", "hard"].filter((k) => k in (m.difficulty_success || {})).map((k) => [k, m.difficulty_success[k]] as [string, number]);
+            return { ...b, grid: { ...b.grid, top: 8 }, tooltip: { ...b.tooltip, trigger: "item", valueFormatter: (v: number) => pct(v) },
+              xAxis: { type: "category", data: e.map((x) => x[0]), ...b.axis }, yAxis: { type: "value", min: 0, max: 1, ...b.axis, axisLabel: { ...b.axis.axisLabel, formatter: (v: number) => `${v * 100}%` } },
+              series: [{ type: "bar", data: e.map((x) => x[1]), barWidth: 28, itemStyle: { color: agentHex(t, r.agent.label), borderRadius: [4, 4, 0, 0] }, label: { show: true, position: "top", formatter: (p: any) => pct(p.value, 0), color: t["ink-2"], fontSize: 11 } }] };
+          }} />
+        </Card>
+        <Card title="Failure categories" sub="click to drill down">
+          {fails.length ? <Chart height={200} onClick={(p) => router.push(`/executions/?agent=${r.agent.label}&failure=${encodeURIComponent(p.name)}`)} option={(t) => {
+            const b = base(t);
+            return { ...b, grid: { ...b.grid, top: 4 }, tooltip: { ...b.tooltip, trigger: "item" }, xAxis: { type: "value", minInterval: 1, ...b.axis }, yAxis: { type: "category", data: fails.map((f) => f[0]), ...b.axis },
+              series: [{ type: "bar", data: fails.map((f) => f[1]), barWidth: 12, itemStyle: { color: t.bad, borderRadius: [0, 4, 4, 0] }, label: { show: true, position: "right", color: t["ink-2"], fontSize: 11 } }] };
+          }} /> : <Empty>No failures.</Empty>}
+        </Card>
+      </div>
+      <Card title={`Results (${r.results.length})`} className="mt-3" pad={false}>
+        <div className="overflow-auto scroll-thin max-h-[560px] mt-2">
+          <table className="tbl">
+            <thead><tr><th>Task</th><th>Category</th><th>Split</th><th>Source</th><th>Verdict</th><th>Score</th><th>Failure</th><th></th><th className="text-right">Latency</th></tr></thead>
+            <tbody>
+              {r.results.map((x: any) => {
+                const reg = m.regressed_tasks?.includes(x.task_id);
+                const imp = m.improved_tasks?.includes(x.task_id);
+                return (
+                  <tr key={x.id} className="click" onClick={() => router.push(`/executions/?id=${x.execution_id}`)} style={reg ? { background: "var(--bad-soft)" } : undefined}>
+                    <td className="max-w-[360px] truncate">{x.title}</td><td className="text-[12.5px] muted">{x.subcategory}</td><td><span className="tag">{x.split}</span></td>
+                    <td><Origin o={x.origin} /></td><td><Verdict success={x.success} /></td><td><Score v={x.weighted_score} /></td>
+                    <td className="text-[12.5px] muted">{x.failure_category || "–"}</td>
+                    <td className="text-[11.5px] font-semibold">{reg ? <span style={{ color: "var(--bad)" }}>▼ regressed</span> : imp ? <span style={{ color: "var(--good)" }}>▲ fixed</span> : ""}</td>
+                    <td className="text-right num">{secs(x.latency_s)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+      <Toast msg={toast} onDone={() => setToast(undefined)} />
+    </div>
+  );
+}

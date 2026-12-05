@@ -21,3 +21,19 @@ jobs:
       - run: python -m pytest -q
         env:
           PYTHONUTF8: "1"
+
+  eval-platform:
+    # Agent Eval Studio (LLM Data Data Processing Solutions/): backend unit + API integration tests, offline
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: "LLM Data Data Processing Solutions"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -r requirements.txt pytest httpx
+      - run: python -m pytest -q tests/unit tests/integration
+        env:
+          PYTHONUTF8: "1"

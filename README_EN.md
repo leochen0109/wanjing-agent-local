@@ -52,6 +52,12 @@ pip install -r requirements-dev.txt
 pytest -q    # fully offline
 ```
 
+## Companion: agent evaluation platform
+
+[`LLM Data Data Processing Solutions/`](LLM%20Data%20Data%20Processing%20Solutions/) holds Agent Eval Studio, the evaluation and continuous-improvement platform for this agent: versioned evaluation tasks and rubrics, mock V1/V2/V3 plus the real agent, automatic scoring with human review, and version comparison, failure analysis and regression detection on a frozen dataset. Start it with `start.bat` in that folder and open http://127.0.0.1:8790. Its specification is `spec.md` there.
+
+The V2 plan for this agent (production QA, scene consistency, audio, homepage covers) is in [`docs/V2_Spec.md`](docs/V2_Spec.md); it is not implemented yet.
+
 ## Acknowledgements
 
 [alibaba/lumenx](https://github.com/alibaba/lumenx) (MIT) for DashScope request formats and style presets; [HKUDS/ViMax](https://github.com/HKUDS/ViMax) (MIT) for the multi-agent decomposition. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

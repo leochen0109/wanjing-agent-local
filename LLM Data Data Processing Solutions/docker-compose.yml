@@ -1,0 +1,30 @@
+# Optional PostgreSQL deployment (the default local run uses SQLite and needs no Docker).
+#   cd frontend && npm install && npm run build && cd ..
+#   docker compose up --build        ->  http://127.0.0.1:8790
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ldps
+      POSTGRES_PASSWORD: ldps
+      POSTGRES_DB: ldps
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ldps"]
+      interval: 3s
+      retries: 20
+  app:
+    build: .
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgresql+psycopg://ldps:ldps@db:5432/ldps
+      LDPS_FAST: "1"
+      VIDEO_AGENT_URL: http://host.docker.internal:8765
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports: ["8790:8790"]
+    volumes: [artifacts:/data]
+volumes:
+  pgdata:
+  artifacts:

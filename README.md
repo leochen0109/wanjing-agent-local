@@ -161,6 +161,12 @@ CI 在 Windows 与 Ubuntu、Python 3.10 / 3.12 上运行。详见 [CONTRIBUTING.
 - **某个镜头显示「动态分镜」**：视频模型失败时会自动用首帧代替，保证成片可合成；把鼠标移到标签上能看到原因，点「重新生成视频」重试。
 - **数据在哪**：`data/projects/<项目id>/`，`project.json` 可直接查看和备份。
 
+## 🧪 配套：Agent 评测与持续改进平台
+
+[`LLM Data Data Processing Solutions/`](LLM%20Data%20Data%20Processing%20Solutions/) 是给本 Agent 配套的评测平台（Agent Eval Studio）：把真实需求变成带版本的评测任务和 Rubric，跑 Mock V1/V2/V3 与真实万镜 Agent，自动评分 + 人工复核，在冻结的数据集上做版本对比、失败分析和回归检测。启动：进入该目录双击 `start.bat`，打开 http://127.0.0.1:8790。规格见其中的 `spec.md`。
+
+V2 规划（生成质量 QA、场景一致性、音频、首页封面）见 [`docs/V2_Spec.md`](docs/V2_Spec.md)，尚未实现。
+
 ## 🙏 致谢
 
 - [alibaba/lumenx](https://github.com/alibaba/lumenx)（MIT）：百炼 API 调用格式、画风预设。
