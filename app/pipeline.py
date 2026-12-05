@@ -11,10 +11,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable
 
-from . import media, settings, store
+from . import media, qa, settings, store
 from .agents import crew
 from .agents import skills as sk
-from .providers.dashscope import DashScope, VOICES
+from .providers.dashscope import DashScope, DashScopeError, VOICES
 
 Progress = Callable[[int, int, str], None]
 
@@ -34,13 +34,18 @@ def _check(pid):
 
 # ====================================================================== media backend
 class Media:
-    """Real DashScope generation, or a free local mock with the same interface."""
+    """Real DashScope generation (with V2 cost tracking & error audit), or a free local mock."""
 
     def __init__(self, pid: str):
         self.pid = pid
         self.s = settings.load()
         self.mode = settings.media_mode(self.s)
-        self.ds = DashScope(self.s) if self.mode == "real" else None
+        self._pending_cost = 0.0
+        self.ds = DashScope(self.s, audit_hook=self._on_audit) if self.mode == "real" else None
+
+    def _on_audit(self, rec: dict) -> None:
+        cost = self._pending_cost if rec.get("final_status") == "succeeded" else 0.0
+        qa.record_cost_and_call(self.pid, cost, rec)
 
     def cancelled(self) -> bool:
         return bool(store.runtime(self.pid).get("cancel"))
@@ -48,6 +53,9 @@ class Media:
     def image(self, prompt: str, out: Path, size: str, refs: list[Path] | None = None, negative: str = "",
               title: str = "", mock_text: str = "") -> Path:
         if self.ds:
+            est = qa.estimate_cost_cny("image")
+            qa.check_budget(self.pid, est, self.s)
+            self._pending_cost = est
             return self.ds.image(prompt, out, size=size, refs=refs, negative=negative, cancelled=self.cancelled)
         w, h = (int(x) for x in size.split("*"))
         scale = 1280 / max(w, h)
@@ -56,15 +64,39 @@ class Media:
 
     def tts(self, text: str, out: Path, voice: str) -> Path:
         if self.ds:
+            est = qa.estimate_cost_cny("tts")
+            qa.check_budget(self.pid, est, self.s)
+            self._pending_cost = est
             return self.ds.tts(text, out, voice=voice)
         return media.silent_wav(out, max(1.2, len(text) * 0.23))
 
-    def video(self, prompt: str, out: Path, *, mode: str, image: Path | None, refs: list[Path], audio: Path | None,
-              duration: int, aspect: str, negative: str, movement: str) -> tuple[Path, bool]:
+    def video(self, prompt: str, out: Path, *, mode: str, image: Path | None, last_image: Path | None = None,
+              refs: list[Path], audio: Path | None, duration: int, aspect: str, negative: str,
+              movement: str, model: str | None = None) -> tuple[Path, bool]:
         """Returns (path, is_real_model_output)."""
         if self.ds and mode != "animatic":
-            return self.ds.video(prompt, out, mode=mode, image=image, refs=refs, audio=audio, duration=duration,
-                                 ratio=aspect, negative=negative, cancelled=self.cancelled), True
+            res = (self.s.get("video_resolution") or "720P").upper()
+            est = qa.estimate_cost_cny("video", duration_s=duration, resolution=res, mode=mode)
+            qa.check_budget(self.pid, est, self.s)
+            self._pending_cost = est
+            try:
+                p = self.ds.video(
+                    prompt, out, mode=mode, image=image, last_image=last_image, refs=refs, audio=audio,
+                    duration=duration, ratio=aspect, negative=negative, model=model, cancelled=self.cancelled,
+                )
+                return p, True
+            except DashScopeError:
+                # If first+last frame via wan2.7-i2v fails on parameter constraint, fallback once to kf2v
+                if last_image is not None and mode == "i2v":
+                    est_kf = qa.estimate_cost_cny("video", duration_s=duration, resolution=res, mode="kf2v")
+                    qa.check_budget(self.pid, est_kf, self.s)
+                    self._pending_cost = est_kf
+                    p = self.ds.video(
+                        prompt, out, mode="kf2v", image=image, last_image=last_image, refs=refs, audio=None,
+                        duration=duration, ratio=aspect, negative=negative, cancelled=self.cancelled,
+                    )
+                    return p, True
+                raise
         if image is None:
             raise RuntimeError("没有首帧图，无法做动态分镜")
         return media.animatic(image, out, duration, media.frame_size(aspect), movement), False
@@ -301,7 +333,7 @@ def apply_storyboard(pid: str, data: dict, prompts: dict[str, dict] | None = Non
         return p["shots"]
 
 
-def keyframe_prompt(p: dict, shot: dict, anchors: list[dict], fix: str = "") -> str:
+def keyframe_prompt(p: dict, shot: dict, anchors: list[dict], fix: str = "", override_prompt: str = "") -> str:
     pos, _ = _style(p)
     refs = [a for a in anchors if a.get("image")]
     kinds = {"character": "角色", "scene": "场景", "prop": "道具"}
@@ -309,9 +341,10 @@ def keyframe_prompt(p: dict, shot: dict, anchors: list[dict], fix: str = "") -> 
     if refs:
         lines.append("参考图说明：" + "；".join(f"图{i}是{kinds[a['type']]}【{a['name']}】" for i, a in enumerate(refs, 1)) +
                      "。画面中的角色、场景、道具必须与对应参考图外观保持一致（脸、发型、服装、配色）。")
-    lines.append(f"画面（{shot.get('shot_size')}，{shot.get('angle')}）：{shot.get('image_prompt') or shot.get('action')}")
+    core = override_prompt or shot.get("image_prompt") or shot.get("action")
+    lines.append(f"画面（{shot.get('shot_size')}，{shot.get('angle')}）：{core}")
     if fix:
-        lines.append(f"修正：{fix}")
+        lines.append(f"修正重点：{fix}")
     lines.append(f"画幅 {p['settings']['aspect']}，电影级构图，画面中不要出现字幕和水印。")
     if pos:
         lines.append(f"画风：{pos}")
@@ -322,54 +355,119 @@ def render_keyframes(pid: str, ids: list[str] | None = None, force: bool = False
                      review: bool | None = None) -> dict:
     p = store.get(pid)
     m = Media(pid)
-    review = m.s.get("keyframe_review") if review is None else review
-    # make sure anchors exist first
+    review = m.s.get("keyframe_review", True) if review is None else review
+    max_tries = int(m.s.get("max_retries", 3)) if (review and m.mode == "real") else 1
+    threshold = float(m.s.get("qa_threshold", 80))
+
     missing = [a["id"] for a in p["anchors"] if not a.get("image")]
     if missing:
         render_anchors(pid, missing, progress=progress)
         p = store.get(pid)
     todo = [s for s in p["shots"] if (not ids or s["id"] in ids)
             and (force or not s.get("keyframe") or s.get("status", {}).get("keyframe") in ("stale", "failed"))]
-    _, neg = _style(p)
+    _, base_neg = _style(p)
 
     def one(shot):
         _check(pid)
-        _set_shot(pid, shot["id"], status={**shot.get("status", {}), "keyframe": "running"})
+        _set_shot(pid, shot["id"], status={**shot.get("status", {}), "keyframe": "running"}, v2_status="Generating")
         pp = store.get(pid)
-        anchors = shot_anchors(pp, shot)
-        refs = [store.abspath(pid, a["image"]) for a in anchors if a.get("image")]
+        shot_now = next(x for x in pp["shots"] if x["id"] == shot["id"])
+        anchors = shot_anchors(pp, shot_now)
+        valid_anchors = [a for a in anchors if a.get("image")]
+        refs = [store.abspath(pid, a["image"]) for a in valid_anchors]
+        ref_names = [a["name"] for a in valid_anchors]
+        pdir = store.project_dir(pid)
+
+        attempts = list(shot_now.get("attempts_keyframe") or [])
+        cur_img_prompt = shot_now.get("image_prompt") or shot_now.get("action", "")
+        cur_neg = base_neg
+        fix = ""
+        budget_stopped = False
+
         try:
-            fix = ""
-            for attempt in range(2 if (review and m.mode == "real") else 1):
-                out = store.project_dir(pid) / "keyframes" / f"{shot['id']}_{int(time.time()*1000)}.png"
-                m.image(keyframe_prompt(pp, shot, anchors, fix), out, media.image_size_param(pp["settings"]["aspect"]),
-                        refs=refs[:9], negative=neg, title=f"{shot['id']} · {shot.get('shot_size','')} · {shot.get('movement','')}",
-                        mock_text=shot.get("action", "") + (f"\n{shot.get('speaker')}：{shot.get('dialogue')}" if shot.get("dialogue") else ""))
-                qa = None
-                if review and m.mode == "real" and refs:
-                    try:
-                        qa = crew.review_keyframe(str(out), [str(r) for r in refs], [a["name"] for a in anchors if a.get("image")], shot.get("action", ""))
-                    except Exception:
-                        qa = None
-                if not qa or int(qa.get("score", 10)) >= 7 or attempt == 1:
+            for attempt_idx in range(1, max_tries + 1):
+                _check(pid)
+                _set_shot(pid, shot["id"], v2_status="Generating")
+                out = pdir / "keyframes" / f"{shot['id']}_{int(time.time()*1000)}.png"
+                full_prompt = keyframe_prompt(pp, shot_now, anchors, fix=fix, override_prompt=cur_img_prompt)
+                m.image(
+                    full_prompt, out, media.image_size_param(pp["settings"]["aspect"]),
+                    refs=refs[:9], negative=cur_neg,
+                    title=f"{shot['id']} · {shot_now.get('shot_size','')} · {shot_now.get('movement','')}",
+                    mock_text=shot_now.get("action", "") + (f"\n{shot_now.get('speaker')}：{shot_now.get('dialogue')}" if shot_now.get("dialogue") else ""),
+                )
+                rel_out = store.rel(pid, out)
+                qa_res = None
+                if review and m.mode == "real":
+                    _set_shot(pid, shot["id"], v2_status="QA Running")
+                    shot_eval_view = {**shot_now, "image_prompt": cur_img_prompt}
+                    qa_res = qa.evaluate_keyframe(pid, pp, shot_eval_view, out, refs, ref_names, threshold=threshold)
+
+                att_rec = {
+                    "attempt": len(attempts) + 1,
+                    "ts": time.time(),
+                    "model": m.s.get("image_model", "wan2.7-image-pro") if m.mode == "real" else "mock",
+                    "prompt": cur_img_prompt,
+                    "negative_prompt": cur_neg,
+                    "path": rel_out,
+                    "qa": qa_res,
+                }
+                attempts.append(att_rec)
+                with store.edit(pid) as px:
+                    sx = next(x for x in px["shots"] if x["id"] == shot["id"])
+                    sx.setdefault("history", [])
+                    if rel_out not in sx["history"]:
+                        sx["history"].append(rel_out)
+                    sx["attempts_keyframe"] = attempts
+
+                if not qa_res or qa_res.get("passed"):
                     break
-                fix = qa.get("fix") or "；".join(qa.get("issues", []))
-            with store.edit(pid) as px:
-                for s in px["shots"]:
-                    if s["id"] == shot["id"]:
-                        s["keyframe"] = store.rel(pid, out)
-                        s.setdefault("history", []).append(s["keyframe"])
-                        if qa:
-                            s["qa"] = qa
-                        _status(s, "keyframe", "done")
-                        if s.get("video"):
-                            _status(s, "video", "stale")
+                if attempt_idx < max_tries:
+                    fix = qa_res.get("fix_prompt") or "；".join(qa_res.get("issues", [])[:3])
+                    if fix and fix not in cur_img_prompt:
+                        cur_img_prompt = f"{cur_img_prompt}。细节要求：{fix}"
+                    cur_neg = f"{base_neg}，畸形手指，乱码文字，水印".strip("，")
+        except qa.BudgetExceededError as be:
+            budget_stopped = True
+            if not attempts:
+                with store.edit(pid) as px:
+                    sx = next(x for x in px["shots"] if x["id"] == shot["id"])
+                    sx["v2_status"] = "Manual Review"
+                    _status(sx, "keyframe", "failed", str(be))
+                raise
         except Exception as e:  # noqa: BLE001
-            with store.edit(pid) as px:
-                for s in px["shots"]:
-                    if s["id"] == shot["id"]:
-                        _status(s, "keyframe", "failed", str(e))
-            raise
+            if not attempts:
+                with store.edit(pid) as px:
+                    for s in px["shots"]:
+                        if s["id"] == shot["id"]:
+                            s["v2_status"] = "Failed"
+                            _status(s, "keyframe", "failed", str(e))
+                raise
+
+        best = qa.pick_best_attempt(attempts, pdir) or attempts[-1]
+        best_qa = best.get("qa")
+        with store.edit(pid) as px:
+            for s in px["shots"]:
+                if s["id"] == shot["id"]:
+                    s["keyframe"] = best["path"]
+                    s["attempts_keyframe"] = attempts
+                    if best_qa:
+                        s["qa"] = best_qa
+                        s["qa_keyframe"] = best_qa
+                        if best_qa.get("passed"):
+                            s["v2_status"] = "QA Passed"
+                            _status(s, "keyframe", "done")
+                        elif budget_stopped or (not best_qa.get("hard_fail") and best_qa.get("total_score", 0) >= 65):
+                            s["v2_status"] = "Manual Review"
+                            _status(s, "keyframe", "done", "首帧未达80分阈值，需人工复核")
+                        else:
+                            s["v2_status"] = "Failed"
+                            _status(s, "keyframe", "failed", "；".join(best_qa.get("issues", [])[:2]) or "首帧QA未通过")
+                    else:
+                        s["v2_status"] = "QA Passed" if m.mode != "real" else "Completed"
+                        _status(s, "keyframe", "done")
+                    if s.get("video"):
+                        _status(s, "video", "stale")
 
     errs = _parallel(pid, todo, one, m.s.get("image_workers", 3), progress, "分镜首帧")
     return {"rendered": len(todo) - len(errs), "failed": len(errs), "errors": errs[:3], "mode": m.mode}
@@ -430,9 +528,34 @@ def synth_voices(pid: str, ids: list[str] | None = None, force: bool = False, pr
     return {"lines": len(todo) - len(errs), "failed": len(errs), "errors": errs[:3]}
 
 
-# ====================================================================== 5. video
+# ====================================================================== 5. video (with V2 multi-frame QA & retry)
+def _generate_end_keyframe(pid: str, m: Media, pp: dict, shot: dict, anchors: list[dict],
+                           first_kf: Path | None, end_prompt: str, neg: str) -> Path:
+    """Generate a geometrically consistent ending keyframe conditioned on the first keyframe + scene anchors."""
+    pdir = store.project_dir(pid)
+    out = pdir / "keyframes" / f"{shot['id']}_end_{int(time.time()*1000)}.png"
+    refs: list[Path] = []
+    if first_kf and first_kf.exists():
+        refs.append(first_kf)
+    for a in anchors:
+        if a.get("image"):
+            ap = store.abspath(pid, a["image"])
+            if ap.exists() and ap not in refs:
+                refs.append(ap)
+    pos, _ = _style(pp)
+    lines = []
+    if first_kf and first_kf.exists():
+        lines.append("参考图1是本镜头的起始首帧，请严格保持完全一致的摄影机机位、焦距、透视角度与建筑/环境主体位置结构不变，仅改变光线和状态！")
+    lines.append(f"镜头结束瞬间画面（{shot.get('shot_size')}，{shot.get('angle')}）：{end_prompt}")
+    lines.append(f"画幅 {pp['settings']['aspect']}，电影级写实画面，不要出现任何文字、字幕或水印。")
+    if pos:
+        lines.append(f"画风：{pos}")
+    m.image("\n".join(lines), out, media.image_size_param(pp["settings"]["aspect"]), refs=refs[:6], negative=neg)
+    return out
+
+
 def render_videos(pid: str, ids: list[str] | None = None, force: bool = False, progress: Progress = _noop,
-                  mode: str | None = None) -> dict:
+                  mode: str | None = None, review: bool | None = None) -> dict:
     s0 = settings.load()
     mode = mode or s0.get("video_mode", "i2v")
     p = store.get(pid)
@@ -448,80 +571,596 @@ def render_videos(pid: str, ids: list[str] | None = None, force: bool = False, p
             synth_voices(pid, need_v, progress=progress)
     p = store.get(pid)
     m = Media(pid)
+    review_on = bool(s0.get("video_review", True) if review is None else review) and m.mode == "real" and mode != "animatic"
+    max_tries = int(s0.get("max_retries", 3)) if review_on else 1
+    threshold = float(s0.get("qa_threshold", 80))
+
     todo = [s for s in p["shots"] if (not ids or s["id"] in ids)
             and (force or not s.get("video") or s.get("status", {}).get("video") in ("stale", "failed"))]
-    _, neg = _style(p)
+    _, base_neg = _style(p)
     aspect = p["settings"]["aspect"]
+    pdir = store.project_dir(pid)
 
     def one(shot):
         _check(pid)
-        _set_shot(pid, shot["id"], status={**shot.get("status", {}), "video": "running"})
+        _set_shot(pid, shot["id"], status={**shot.get("status", {}), "video": "running"}, v2_status="Generating")
         pp = store.get(pid)
         shot_now = next(x for x in pp["shots"] if x["id"] == shot["id"])
         anchors = shot_anchors(pp, shot_now)
-        kf = store.abspath(pid, shot_now["keyframe"]) if shot_now.get("keyframe") else None
-        refs = [store.abspath(pid, a["image"]) for a in anchors if a.get("image")]
-        prompt = (shot_now.get("video_prompt") or shot_now.get("action", "")) + f" 镜头运动：{shot_now.get('movement', '固定')}。"
-        if mode == "r2v" and refs:
-            prompt = "；".join(f"图{i}是【{a['name']}】" for i, a in enumerate([a for a in anchors if a.get('image')], 1)) + "。" + prompt
-        audio = None
-        has_voice = False
-        if shot_now.get("dialogue"):
-            if drive == "tts_drive" and shot_now.get("audio") and mode == "i2v":
-                audio = store.abspath(pid, shot_now["audio"])
-                has_voice = True
-            elif drive == "native":
-                prompt += f" 【{shot_now.get('speaker','')}】说：“{shot_now['dialogue']}”"
-                has_voice = True
-        dur = shot_now["duration"]
-        out = store.project_dir(pid) / "videos" / f"{shot['id']}_{int(time.time()*1000)}.mp4"
-        if audio is not None:
-            alen = shot_now.get("audio_len") or media.wav_duration(audio)
-            dur = int(min(15, max(dur, math.ceil(alen + 0.6))))
-            if m.mode == "real":
-                audio = media.pad_audio(audio, store.project_dir(pid) / "audio" / f"{shot['id']}_drive.wav",
-                                        min_sec=max(3.0, min(dur, alen + 0.5)))
-        try:
+        valid_anchors = [a for a in anchors if a.get("image")]
+        refs = [store.abspath(pid, a["image"]) for a in valid_anchors]
+        ref_names = [a["name"] for a in valid_anchors]
+
+        # Fast path for mock / animatic mode (preserves 100% compatibility with offline unit tests)
+        if not review_on:
+            kf = store.abspath(pid, shot_now["keyframe"]) if shot_now.get("keyframe") else None
+            end_kf = store.abspath(pid, shot_now["end_keyframe"]) if shot_now.get("end_keyframe") else None
+            prompt = (shot_now.get("video_prompt") or shot_now.get("action", "")) + f" 镜头运动：{shot_now.get('movement', '固定')}。"
+            if mode == "r2v" and refs:
+                prompt = "；".join(f"图{i}是【{a['name']}】" for i, a in enumerate(valid_anchors, 1)) + "。" + prompt
+            audio = None
+            has_voice = False
+            if shot_now.get("dialogue"):
+                if drive == "tts_drive" and shot_now.get("audio") and mode == "i2v" and not end_kf:
+                    audio = store.abspath(pid, shot_now["audio"])
+                    has_voice = True
+                elif drive == "native":
+                    prompt += f" 【{shot_now.get('speaker','')}】说：“{shot_now['dialogue']}”"
+                    has_voice = True
+            dur = shot_now["duration"]
+            out = pdir / "videos" / f"{shot['id']}_{int(time.time()*1000)}.mp4"
+            if audio is not None:
+                alen = shot_now.get("audio_len") or media.wav_duration(audio)
+                dur = int(min(15, max(dur, math.ceil(alen + 0.6))))
+                if m.mode == "real":
+                    audio = media.pad_audio(audio, pdir / "audio" / f"{shot['id']}_drive.wav",
+                                            min_sec=max(3.0, min(dur, alen + 0.5)))
             try:
                 fallback_err = ""
-                try:
+                if m.mode == "real":
+                    path, real = m.video(prompt, out, mode=mode, image=kf, last_image=end_kf, refs=refs, audio=audio,
+                                         duration=dur, aspect=aspect, negative=base_neg, movement=shot_now.get("movement", ""))
+                else:
                     path, real = m.video(prompt, out, mode=mode, image=kf, refs=refs, audio=audio, duration=dur,
-                                         aspect=aspect, negative=neg, movement=shot_now.get("movement", ""))
-                except Cancelled:
-                    raise
-                except Exception as e_audio:  # noqa: BLE001
-                    if audio is None:
-                        raise
-                    # driving audio rejected -> generate silently, the TTS is mixed in at assembly
-                    has_voice = False
-                    fallback_err = f"音频驱动失败，已改为后期配音：{str(e_audio)[:120]}"
-                    path, real = m.video(prompt, out, mode=mode, image=kf, refs=refs, audio=None, duration=dur,
-                                         aspect=aspect, negative=neg, movement=shot_now.get("movement", ""))
-            except Cancelled:
+                                         aspect=aspect, negative=base_neg, movement=shot_now.get("movement", ""))
+                with store.edit(pid) as px:
+                    for s in px["shots"]:
+                        if s["id"] == shot["id"]:
+                            s["video"] = store.rel(pid, path)
+                            s["video_real"] = real
+                            s["video_has_voice"] = bool(real and has_voice)
+                            s.setdefault("history_video", []).append(s["video"])
+                            s["v2_status"] = "Completed"
+                            _status(s, "video", "done", fallback_err)
+                    px["output"] = {**px.get("output", {}), "stale": True}
+                return
+            except Exception as e:
+                with store.edit(pid) as px:
+                    for s in px["shots"]:
+                        if s["id"] == shot["id"]:
+                            s["v2_status"] = "Failed"
+                            _status(s, "video", "failed", str(e))
                 raise
-            except Exception as e:  # noqa: BLE001 - keep the film assemblable
-                if not kf:
-                    raise
-                fallback_err = f"视频模型失败，已用动态分镜代替：{e}"
-                path, real = media.animatic(kf, out, dur, media.frame_size(aspect), shot_now.get("movement", "")), False
+
+        # V2 Real Multi-Frame QA + Up-to-3 Diagnostic Retries + Best-Candidate Selection
+        attempts = list(shot_now.get("attempts_video") or [])
+        cur_img_p = shot_now.get("image_prompt") or shot_now.get("action", "")
+        cur_vid_p = shot_now.get("video_prompt") or shot_now.get("action", "")
+        cur_neg = base_neg
+        cur_kf = store.abspath(pid, shot_now["keyframe"]) if shot_now.get("keyframe") else None
+        cur_end_kf = store.abspath(pid, shot_now["end_keyframe"]) if shot_now.get("end_keyframe") else None
+        budget_stopped = False
+        last_err = ""
+
+        for try_idx in range(1, max_tries + 1):
+            _check(pid)
+            _set_shot(pid, shot["id"], v2_status="Generating")
+            prompt = cur_vid_p + f" 镜头运动：{shot_now.get('movement', '固定')}。"
+            if mode == "r2v" and refs:
+                prompt = "；".join(f"图{i}是【{a['name']}】" for i, a in enumerate(valid_anchors, 1)) + "。" + prompt
+
+            audio = None
+            has_voice = False
+            if shot_now.get("dialogue"):
+                if drive == "tts_drive" and shot_now.get("audio") and mode == "i2v" and not cur_end_kf:
+                    audio = store.abspath(pid, shot_now["audio"])
+                    has_voice = True
+                elif drive == "native":
+                    prompt += f" 【{shot_now.get('speaker','')}】说：“{shot_now['dialogue']}”"
+                    has_voice = True
+
+            dur = shot_now["duration"]
+            if audio is not None:
+                alen = shot_now.get("audio_len") or media.wav_duration(audio)
+                dur = int(min(15, max(dur, math.ceil(alen + 0.6))))
+                audio = media.pad_audio(audio, pdir / "audio" / f"{shot['id']}_drive.wav",
+                                        min_sec=max(3.0, min(dur, alen + 0.5)))
+
+            out = pdir / "videos" / f"{shot['id']}_{int(time.time()*1000)}.mp4"
+            try:
+                try:
+                    path, real = m.video(
+                        prompt, out, mode=mode, image=cur_kf, last_image=cur_end_kf, refs=refs,
+                        audio=audio, duration=dur, aspect=aspect, negative=cur_neg, movement=shot_now.get("movement", ""),
+                    )
+                except DashScopeError as e_aud:
+                    if audio is not None and e_aud.category == "Invalid Parameters":
+                        has_voice = False
+                        path, real = m.video(
+                            prompt, out, mode=mode, image=cur_kf, last_image=cur_end_kf, refs=refs,
+                            audio=None, duration=dur, aspect=aspect, negative=cur_neg, movement=shot_now.get("movement", ""),
+                        )
+                    else:
+                        raise
+            except qa.BudgetExceededError as be:
+                budget_stopped = True
+                last_err = str(be)
+                break
+            except Exception as e:
+                last_err = str(e)
+                if try_idx >= max_tries:
+                    break
+                cur_vid_p = f"{cur_vid_p}（重试修正参数与镜头运动稳定性）"
+                continue
+
+            rel_vid = store.rel(pid, path)
+            rel_kf = store.rel(pid, cur_kf) if cur_kf and cur_kf.exists() else shot_now.get("keyframe", "")
+            rel_end_kf = store.rel(pid, cur_end_kf) if cur_end_kf and cur_end_kf.exists() else ""
+
+            _set_shot(pid, shot["id"], v2_status="QA Running")
+            try:
+                eval_shot_view = {
+                    **shot_now,
+                    "image_prompt": cur_img_p,
+                    "video_prompt": cur_vid_p,
+                    "video_has_voice": bool(real and has_voice),
+                }
+                qa_res = qa.evaluate_shot_video(pid, pp, eval_shot_view, path, refs, ref_names, threshold=threshold)
+            except qa.BudgetExceededError as be:
+                budget_stopped = True
+                last_err = str(be)
+                qa_res = {"total_score": 0.0, "passed": False, "hard_fail": False, "issues": [str(be)]}
+
+            att_rec = {
+                "attempt": len(attempts) + 1,
+                "source": "V2",
+                "ts": time.time(),
+                "model": m.s.get("video_model", "wan2.7-i2v"),
+                "mode": "i2v_flf" if cur_end_kf else mode,
+                "keyframe": rel_kf,
+                "end_keyframe": rel_end_kf,
+                "image_prompt": cur_img_p,
+                "video_prompt": cur_vid_p,
+                "negative_prompt": cur_neg,
+                "path": rel_vid,
+                "video_real": real,
+                "video_has_voice": bool(real and has_voice),
+                "qa": qa_res,
+            }
+            attempts.append(att_rec)
             with store.edit(pid) as px:
-                for s in px["shots"]:
-                    if s["id"] == shot["id"]:
-                        s["video"] = store.rel(pid, path)
-                        s["video_real"] = real
-                        s["video_has_voice"] = bool(real and has_voice)
-                        s.setdefault("history_video", []).append(s["video"])
-                        _status(s, "video", "done", fallback_err)
-                px["output"] = {**px.get("output", {}), "stale": True}
-        except Exception as e:  # noqa: BLE001
+                sx = next(x for x in px["shots"] if x["id"] == shot["id"])
+                sx.setdefault("history_video", [])
+                if rel_vid not in sx["history_video"]:
+                    sx["history_video"].append(rel_vid)
+                sx["attempts_video"] = attempts
+
+            if qa_res.get("passed") or budget_stopped:
+                break
+
+            if try_idx < max_tries:
+                try:
+                    rw = qa.diagnose_and_rewrite(pid, pp, {**shot_now, "image_prompt": cur_img_p, "video_prompt": cur_vid_p}, qa_res, try_idx)
+                    cur_img_p = rw["image_prompt"]
+                    cur_vid_p = rw["video_prompt"]
+                    if rw.get("negative_prompt"):
+                        cur_neg = f"{base_neg}，{rw['negative_prompt']}".strip("，")
+                    if rw.get("rerender_keyframe"):
+                        new_kf = pdir / "keyframes" / f"{shot['id']}_r{try_idx}_{int(time.time()*1000)}.png"
+                        m.image(
+                            keyframe_prompt(pp, shot_now, anchors, override_prompt=cur_img_p),
+                            new_kf, media.image_size_param(aspect), refs=refs[:9], negative=cur_neg,
+                        )
+                        cur_kf = new_kf
+                        with store.edit(pid) as px:
+                            sx = next(x for x in px["shots"] if x["id"] == shot["id"])
+                            sx.setdefault("history", []).append(store.rel(pid, new_kf))
+                    if rw.get("use_end_frame") and rw.get("end_image_prompt") and not shot_now.get("dialogue"):
+                        cur_end_kf = _generate_end_keyframe(pid, m, pp, shot_now, anchors, cur_kf, rw["end_image_prompt"], cur_neg)
+                except qa.BudgetExceededError as be:
+                    budget_stopped = True
+                    last_err = str(be)
+                    break
+
+        best = qa.pick_best_attempt(attempts, pdir)
+        if not best:
             with store.edit(pid) as px:
-                for s in px["shots"]:
-                    if s["id"] == shot["id"]:
-                        _status(s, "video", "failed", str(e))
-            raise
+                sx = next(x for x in px["shots"] if x["id"] == shot["id"])
+                sx["v2_status"] = "Manual Review" if budget_stopped else "Failed"
+                _status(sx, "video", "failed", last_err or "视频生成失败")
+            raise RuntimeError(last_err or f"{shot['id']} 视频生成失败")
+
+        best_qa = best.get("qa") or {}
+        with store.edit(pid) as px:
+            sx = next(x for x in px["shots"] if x["id"] == shot["id"])
+            sx["video"] = best["path"]
+            if best.get("keyframe"):
+                sx["keyframe"] = best["keyframe"]
+            if best.get("end_keyframe"):
+                sx["end_keyframe"] = best["end_keyframe"]
+            if best.get("image_prompt"):
+                sx["image_prompt"] = best["image_prompt"]
+            if best.get("video_prompt"):
+                sx["video_prompt"] = best["video_prompt"]
+            sx["video_real"] = bool(best.get("video_real", True))
+            sx["video_has_voice"] = bool(best.get("video_has_voice", False))
+            sx["attempts_video"] = attempts
+            sx["qa_video"] = best_qa
+            sx["qa"] = best_qa
+            if best_qa.get("passed"):
+                sx["v2_status"] = "QA Passed"
+                _status(sx, "video", "done")
+            elif budget_stopped or (not best_qa.get("hard_fail") and best_qa.get("total_score", 0) >= 65):
+                sx["v2_status"] = "Manual Review"
+                _status(sx, "video", "done", last_err or f"QA得分 {best_qa.get('total_score')}/100 未过阈值，转人工审核")
+            else:
+                sx["v2_status"] = "Failed"
+                _status(sx, "video", "failed", "；".join(best_qa.get("issues", [])[:2]) or "QA未通过（硬性失败或低分）")
+            px["output"] = {**px.get("output", {}), "stale": True}
 
     errs = _parallel(pid, todo, one, m.s.get("video_workers", 2), progress, "镜头视频")
     return {"rendered": len(todo) - len(errs), "failed": len(errs), "errors": errs[:3], "mode": m.mode if mode != "animatic" else "animatic"}
+
+
+# ====================================================================== V2 full-project QA & multi-candidate remediation
+def review_all_shots(pid: str, ids: list[str] | None = None, *, check_audio: bool = True,
+                     record_v1_baseline: bool = False, progress: Progress = _noop) -> dict:
+    """Run the 7-dimension QA engine across all (or specified) shots of an existing project."""
+    p = store.get(pid)
+    s0 = settings.load()
+    threshold = float(s0.get("qa_threshold", 80))
+    targets = [s for s in p["shots"] if not ids or s["id"] in ids]
+    pdir = store.project_dir(pid)
+
+    def one(shot):
+        _check(pid)
+        sid = shot["id"]
+        _set_shot(pid, sid, v2_status="QA Running")
+        pp = store.get(pid)
+        s_now = next(x for x in pp["shots"] if x["id"] == sid)
+        anchors = shot_anchors(pp, s_now)
+        valid_anchors = [a for a in anchors if a.get("image")]
+        refs = [store.abspath(pid, a["image"]) for a in valid_anchors]
+        ref_names = [a["name"] for a in valid_anchors]
+
+        kf_qa = None
+        if s_now.get("keyframe"):
+            kf_path = store.abspath(pid, s_now["keyframe"])
+            if kf_path.exists():
+                kf_qa = qa.evaluate_keyframe(pid, pp, s_now, kf_path, refs, ref_names, threshold=threshold)
+
+        vid_qa = None
+        if s_now.get("video"):
+            vid_path = store.abspath(pid, s_now["video"])
+            if vid_path.exists():
+                vid_qa = qa.evaluate_shot_video(pid, pp, s_now, vid_path, refs, ref_names,
+                                                threshold=threshold, check_audio=check_audio)
+
+        with store.edit(pid) as px:
+            sx = next(x for x in px["shots"] if x["id"] == sid)
+            if kf_qa:
+                sx["qa_keyframe"] = kf_qa
+            if vid_qa:
+                sx["qa_video"] = vid_qa
+                sx["qa"] = vid_qa
+                if record_v1_baseline and "v1_qa_video" not in sx:
+                    sx["v1_qa_video"] = vid_qa
+                # Seed attempts_video with the existing baseline asset so future retries compare against it
+                atts = list(sx.get("attempts_video") or [])
+                if not any(a.get("path") == sx.get("video") for a in atts):
+                    atts.insert(0, {
+                        "attempt": 0,
+                        "source": "V1" if record_v1_baseline else "existing",
+                        "ts": time.time(),
+                        "model": "wan2.7-i2v (V1)",
+                        "mode": "i2v",
+                        "keyframe": sx.get("keyframe", ""),
+                        "image_prompt": sx.get("image_prompt", ""),
+                        "video_prompt": sx.get("video_prompt", ""),
+                        "path": sx.get("video", ""),
+                        "video_real": bool(sx.get("video_real", True)),
+                        "video_has_voice": bool(sx.get("video_has_voice", False)),
+                        "qa": vid_qa,
+                    })
+                    sx["attempts_video"] = atts
+                if vid_qa.get("passed"):
+                    sx["v2_status"] = "QA Passed"
+                elif not vid_qa.get("hard_fail") and vid_qa.get("total_score", 0) >= 65:
+                    sx["v2_status"] = "Manual Review"
+                else:
+                    sx["v2_status"] = "Failed"
+
+    errs = _parallel(pid, targets, one, 3, progress, "全量分镜质检")
+    p_after = store.get(pid)
+    passed = [s["id"] for s in p_after["shots"] if s.get("v2_status") == "QA Passed"]
+    failed = [s["id"] for s in p_after["shots"] if s.get("v2_status") in ("Failed", "Manual Review")]
+    return {"checked": len(targets), "passed": passed, "needs_fix": failed, "errors": errs}
+
+
+def remediate_shot(pid: str, sid: str, *, num_candidates: int = 1, max_retries: int | None = None,
+                   override_plan: dict | None = None) -> dict:
+    """Remediate a single shot: supports multi-candidate side-by-side generation (e.g. S10)
+    or first+last-frame state-transition generation (e.g. S01) + diagnostic retries."""
+    s0 = settings.load()
+    threshold = float(s0.get("qa_threshold", 80))
+    max_tries = int(max_retries if max_retries is not None else s0.get("max_retries", 3))
+    drive = s0.get("dialogue_audio", "tts_drive")
+    m = Media(pid)
+    pdir = store.project_dir(pid)
+
+    pp = store.get(pid)
+    shot_now = next(x for x in pp["shots"] if x["id"] == sid)
+    _, base_neg = _style(pp)
+    aspect = pp["settings"]["aspect"]
+    anchors = shot_anchors(pp, shot_now)
+    valid_anchors = [a for a in anchors if a.get("image")]
+    refs = [store.abspath(pid, a["image"]) for a in valid_anchors]
+    ref_names = [a["name"] for a in valid_anchors]
+
+    attempts = list(shot_now.get("attempts_video") or [])
+    prev_qa = shot_now.get("qa_video") or shot_now.get("qa") or {"issues": ["画面需要优化提升"], "total_score": 0}
+
+    total_runs = max(num_candidates, 1)
+    budget_stopped = False
+
+    for run_idx in range(1, total_runs + 1):
+        _check(pid)
+        # Build plan for this candidate / retry
+        if override_plan and run_idx == 1:
+            plan = dict(override_plan)
+        elif override_plan and num_candidates > 1:
+            # Slight variation per candidate in multi-candidate mode (e.g. S10)
+            plan = dict(override_plan)
+            variants = [
+                "",
+                "光影更加柔和细腻，特写景深突出眼角晶莹泪珠与温暖笑容的层次感。",
+                "电影级微距质感，楼梯间微弱暖光映亮脸庞，人物神情真挚动人，手部动作自然清晰。",
+            ]
+            extra = variants[(run_idx - 1) % len(variants)]
+            if extra:
+                plan["image_prompt"] = f"{plan['image_prompt']} {extra}"
+                plan["video_prompt"] = f"{plan['video_prompt']} {extra}"
+        else:
+            latest_fail_qa = (attempts[-1].get("qa") if attempts else None) or prev_qa
+            plan = qa.diagnose_and_rewrite(pid, pp, shot_now, latest_fail_qa, run_idx)
+
+        cur_img_p = plan.get("image_prompt") or shot_now.get("image_prompt") or shot_now.get("action", "")
+        cur_vid_p = plan.get("video_prompt") or shot_now.get("video_prompt") or shot_now.get("action", "")
+        cur_neg = f"{base_neg}，{plan.get('negative_prompt', '')}".strip("，")
+
+        try:
+            _set_shot(pid, sid, v2_status="Generating", status={**shot_now.get("status", {}), "video": "running"})
+            cur_kf = store.abspath(pid, shot_now["keyframe"]) if shot_now.get("keyframe") else None
+            if plan.get("rerender_keyframe", True) or cur_kf is None or not cur_kf.exists():
+                kf_out = pdir / "keyframes" / f"{sid}_v2c{run_idx}_{int(time.time()*1000)}.png"
+                m.image(
+                    keyframe_prompt(pp, shot_now, anchors, override_prompt=cur_img_p),
+                    kf_out, media.image_size_param(aspect), refs=refs[:9], negative=cur_neg,
+                )
+                cur_kf = kf_out
+                with store.edit(pid) as px:
+                    sx = next(x for x in px["shots"] if x["id"] == sid)
+                    sx.setdefault("history", []).append(store.rel(pid, kf_out))
+
+            cur_end_kf = None
+            if plan.get("use_end_frame") and plan.get("end_image_prompt") and not shot_now.get("dialogue"):
+                cur_end_kf = _generate_end_keyframe(pid, m, pp, shot_now, anchors, cur_kf, plan["end_image_prompt"], cur_neg)
+
+            audio = None
+            has_voice = False
+            if shot_now.get("dialogue") and drive == "tts_drive" and shot_now.get("audio") and not cur_end_kf:
+                audio = store.abspath(pid, shot_now["audio"])
+                has_voice = True
+
+            dur = shot_now["duration"]
+            if audio is not None:
+                alen = shot_now.get("audio_len") or media.wav_duration(audio)
+                dur = int(min(15, max(dur, math.ceil(alen + 0.6))))
+                audio = media.pad_audio(audio, pdir / "audio" / f"{sid}_drive.wav",
+                                        min_sec=max(3.0, min(dur, alen + 0.5)))
+
+            vid_out = pdir / "videos" / f"{sid}_v2c{run_idx}_{int(time.time()*1000)}.mp4"
+            full_vid_p = cur_vid_p + f" 镜头运动：{shot_now.get('movement', '固定')}。"
+            vpath, real = m.video(
+                full_vid_p, vid_out, mode="i2v", image=cur_kf, last_image=cur_end_kf, refs=refs,
+                audio=audio, duration=dur, aspect=aspect, negative=cur_neg, movement=shot_now.get("movement", ""),
+            )
+
+            _set_shot(pid, sid, v2_status="QA Running")
+            eval_view = {**shot_now, "image_prompt": cur_img_p, "video_prompt": cur_vid_p, "video_has_voice": bool(real and has_voice)}
+            qa_res = qa.evaluate_shot_video(pid, pp, eval_view, vpath, refs, ref_names, threshold=threshold)
+
+            rec = {
+                "attempt": len(attempts) + 1,
+                "source": f"V2-cand-{run_idx}",
+                "ts": time.time(),
+                "model": m.s.get("video_model", "wan2.7-i2v"),
+                "mode": "i2v_flf" if cur_end_kf else "i2v",
+                "keyframe": store.rel(pid, cur_kf) if cur_kf else "",
+                "end_keyframe": store.rel(pid, cur_end_kf) if cur_end_kf else "",
+                "image_prompt": cur_img_p,
+                "video_prompt": cur_vid_p,
+                "negative_prompt": cur_neg,
+                "diagnosis": plan.get("diagnosis", ""),
+                "path": store.rel(pid, vpath),
+                "video_real": real,
+                "video_has_voice": bool(real and has_voice),
+                "qa": qa_res,
+            }
+            attempts.append(rec)
+            with store.edit(pid) as px:
+                sx = next(x for x in px["shots"] if x["id"] == sid)
+                sx.setdefault("history_video", []).append(rec["path"])
+                sx["attempts_video"] = attempts
+
+            # In single-target retry mode (num_candidates == 1), stop early once QA passes; else keep going up to max_tries
+            if num_candidates == 1:
+                if qa_res.get("passed"):
+                    break
+                if run_idx == total_runs and total_runs < max_tries:
+                    # Extend up to max_tries if first remediation didn't pass yet
+                    return _continue_retries(pid, sid, attempts, max_tries - 1)
+        except qa.BudgetExceededError:
+            budget_stopped = True
+            break
+
+    return _finalize_shot_selection(pid, sid, attempts, budget_stopped)
+
+
+def _continue_retries(pid: str, sid: str, attempts: list[dict], remaining: int) -> dict:
+    s0 = settings.load()
+    threshold = float(s0.get("qa_threshold", 80))
+    drive = s0.get("dialogue_audio", "tts_drive")
+    m = Media(pid)
+    pdir = store.project_dir(pid)
+    pp = store.get(pid)
+    shot_now = next(x for x in pp["shots"] if x["id"] == sid)
+    _, base_neg = _style(pp)
+    aspect = pp["settings"]["aspect"]
+    anchors = shot_anchors(pp, shot_now)
+    valid_anchors = [a for a in anchors if a.get("image")]
+    refs = [store.abspath(pid, a["image"]) for a in valid_anchors]
+    ref_names = [a["name"] for a in valid_anchors]
+    budget_stopped = False
+
+    for step_idx in range(1, remaining + 1):
+        _check(pid)
+        latest_qa = attempts[-1].get("qa") or {}
+        cur_state = {
+            **shot_now,
+            "image_prompt": attempts[-1].get("image_prompt") or shot_now.get("image_prompt", ""),
+            "video_prompt": attempts[-1].get("video_prompt") or shot_now.get("video_prompt", ""),
+        }
+        try:
+            plan = qa.diagnose_and_rewrite(pid, pp, cur_state, latest_qa, step_idx + 1)
+            cur_img_p = plan["image_prompt"]
+            cur_vid_p = plan["video_prompt"]
+            cur_neg = f"{base_neg}，{plan.get('negative_prompt', '')}".strip("，")
+
+            _set_shot(pid, sid, v2_status="Generating")
+            cur_kf = store.abspath(pid, attempts[-1].get("keyframe") or shot_now.get("keyframe", ""))
+            if plan.get("rerender_keyframe", True) or not cur_kf.exists():
+                kf_out = pdir / "keyframes" / f"{sid}_v2r{step_idx}_{int(time.time()*1000)}.png"
+                m.image(
+                    keyframe_prompt(pp, shot_now, anchors, override_prompt=cur_img_p),
+                    kf_out, media.image_size_param(aspect), refs=refs[:9], negative=cur_neg,
+                )
+                cur_kf = kf_out
+                with store.edit(pid) as px:
+                    sx = next(x for x in px["shots"] if x["id"] == sid)
+                    sx.setdefault("history", []).append(store.rel(pid, kf_out))
+
+            cur_end_kf = None
+            if plan.get("use_end_frame") and plan.get("end_image_prompt") and not shot_now.get("dialogue"):
+                cur_end_kf = _generate_end_keyframe(pid, m, pp, shot_now, anchors, cur_kf, plan["end_image_prompt"], cur_neg)
+
+            audio = None
+            has_voice = False
+            if shot_now.get("dialogue") and drive == "tts_drive" and shot_now.get("audio") and not cur_end_kf:
+                audio = store.abspath(pid, shot_now["audio"])
+                has_voice = True
+
+            dur = shot_now["duration"]
+            if audio is not None:
+                alen = shot_now.get("audio_len") or media.wav_duration(audio)
+                dur = int(min(15, max(dur, math.ceil(alen + 0.6))))
+                audio = media.pad_audio(audio, pdir / "audio" / f"{sid}_drive.wav",
+                                        min_sec=max(3.0, min(dur, alen + 0.5)))
+
+            vid_out = pdir / "videos" / f"{sid}_v2r{step_idx}_{int(time.time()*1000)}.mp4"
+            vpath, real = m.video(
+                cur_vid_p + f" 镜头运动：{shot_now.get('movement', '固定')}。",
+                vid_out, mode="i2v", image=cur_kf, last_image=cur_end_kf, refs=refs,
+                audio=audio, duration=dur, aspect=aspect, negative=cur_neg, movement=shot_now.get("movement", ""),
+            )
+            _set_shot(pid, sid, v2_status="QA Running")
+            eval_view = {**shot_now, "image_prompt": cur_img_p, "video_prompt": cur_vid_p, "video_has_voice": bool(real and has_voice)}
+            qa_res = qa.evaluate_shot_video(pid, pp, eval_view, vpath, refs, ref_names, threshold=threshold)
+            rec = {
+                "attempt": len(attempts) + 1,
+                "source": f"V2-retry-{step_idx+1}",
+                "ts": time.time(),
+                "model": m.s.get("video_model", "wan2.7-i2v"),
+                "mode": "i2v_flf" if cur_end_kf else "i2v",
+                "keyframe": store.rel(pid, cur_kf),
+                "end_keyframe": store.rel(pid, cur_end_kf) if cur_end_kf else "",
+                "image_prompt": cur_img_p,
+                "video_prompt": cur_vid_p,
+                "negative_prompt": cur_neg,
+                "diagnosis": plan.get("diagnosis", ""),
+                "path": store.rel(pid, vpath),
+                "video_real": real,
+                "video_has_voice": bool(real and has_voice),
+                "qa": qa_res,
+            }
+            attempts.append(rec)
+            with store.edit(pid) as px:
+                sx = next(x for x in px["shots"] if x["id"] == sid)
+                sx.setdefault("history_video", []).append(rec["path"])
+                sx["attempts_video"] = attempts
+            if qa_res.get("passed"):
+                break
+        except qa.BudgetExceededError:
+            budget_stopped = True
+            break
+
+    return _finalize_shot_selection(pid, sid, attempts, budget_stopped)
+
+
+def _finalize_shot_selection(pid: str, sid: str, attempts: list[dict], budget_stopped: bool) -> dict:
+    pdir = store.project_dir(pid)
+    best = qa.pick_best_attempt(attempts, pdir)
+    if not best:
+        raise RuntimeError(f"{sid} 无有效候选版本")
+    bqa = best.get("qa") or {}
+    with store.edit(pid) as px:
+        sx = next(x for x in px["shots"] if x["id"] == sid)
+        sx["video"] = best["path"]
+        if best.get("keyframe"):
+            sx["keyframe"] = best["keyframe"]
+        if best.get("end_keyframe"):
+            sx["end_keyframe"] = best["end_keyframe"]
+        else:
+            sx.pop("end_keyframe", None)
+        if best.get("image_prompt"):
+            sx["image_prompt"] = best["image_prompt"]
+        if best.get("video_prompt"):
+            sx["video_prompt"] = best["video_prompt"]
+        sx["video_real"] = bool(best.get("video_real", True))
+        sx["video_has_voice"] = bool(best.get("video_has_voice", False))
+        sx["selected_source"] = best.get("source", "V2")
+        sx["attempts_video"] = attempts
+        sx["qa_video"] = bqa
+        sx["qa"] = bqa
+        if bqa.get("passed"):
+            sx["v2_status"] = "QA Passed"
+            _status(sx, "video", "done")
+        elif budget_stopped or (not bqa.get("hard_fail") and bqa.get("total_score", 0) >= 65):
+            sx["v2_status"] = "Manual Review"
+            _status(sx, "video", "done", f"最高分 {bqa.get('total_score')}/100 未过阈值，需人工复核")
+        else:
+            sx["v2_status"] = "Failed"
+            _status(sx, "video", "failed", "；".join(bqa.get("issues", [])[:2]) or "QA未通过")
+        px["output"] = {**px.get("output", {}), "stale": True}
+    return {
+        "shot_id": sid,
+        "selected_source": best.get("source"),
+        "selected_video": best["path"],
+        "total_attempts": len(attempts),
+        "score": bqa.get("total_score"),
+        "passed": bqa.get("passed"),
+        "v2_status": "QA Passed" if bqa.get("passed") else ("Manual Review" if (budget_stopped or (not bqa.get("hard_fail") and bqa.get("total_score", 0) >= 65)) else "Failed"),
+    }
 
 
 # ====================================================================== 6. assemble

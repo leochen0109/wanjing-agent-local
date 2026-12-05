@@ -62,7 +62,13 @@ DEFAULTS: dict = {
     "media_mode": "auto",        # auto: real if a DashScope key exists, else mock; real; mock
     "video_mode": "i2v",         # i2v | r2v | animatic (Ken-Burns from keyframes, free)
     "dialogue_audio": "tts_drive",  # tts_drive: TTS drives lip-sync | overlay | native (model speaks)
-    "keyframe_review": False,    # QA agent checks keyframes against anchors with a VL model
+    "keyframe_review": True,     # QA agent checks keyframes against anchors with a VL model
+    "video_review": True,        # V2 multi-frame + ffmpeg + audio-visual QA on generated videos
+    "qa_threshold": 80,          # 0..100 pass mark for V2 QA engine
+    "max_retries": 3,            # max total generation attempts per shot asset (configurable)
+    "budget_limit_cny": 500.0,   # per-project CNY budget circuit breaker
+    "omni_model": "qwen3.5-omni-plus",
+    "omni_fallback_models": ["qwen3.8-omni-flash", "qwen3-omni-flash"],
     "image_workers": 3,
     "video_workers": 2,
     "watermark": False,

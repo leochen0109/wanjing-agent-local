@@ -446,11 +446,75 @@ def ambient_score(out: str | Path, seconds: float, mood: str = "calm") -> Path:
 
 
 def extract_frame(video: str | Path, out: str | Path, at: float = 0.5, last: bool = False) -> Path:
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
     if last:
         d = probe(video)["duration"]
-        at = max(0.0, d - 0.1)
+        at = max(0.0, d - 0.15)
     run(["-ss", f"{at:.2f}", "-i", video, "-frames:v", "1", "-q:v", "2", out])
-    return Path(out)
+    return out
+
+
+def sample_frames(video: str | Path, out_dir: str | Path, prefix: str = "frame", count: int = 4) -> list[Path]:
+    """Extract `count` ordered frames spanning start -> middle -> true end of a video."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dur = probe(video)["duration"] or 4.0
+    count = max(2, count)
+    t_start = min(0.15, dur * 0.05)
+    t_end = max(t_start, dur - 0.15)
+    if count == 2:
+        positions = [t_start, t_end]
+    else:
+        step = (t_end - t_start) / (count - 1)
+        positions = [t_start + i * step for i in range(count)]
+    paths: list[Path] = []
+    for idx, ts in enumerate(positions):
+        fp = out_dir / f"{prefix}_{idx:02d}_{int(ts*100):04d}.jpg"
+        try:
+            extract_frame(video, fp, at=ts, last=False)
+            if fp.exists() and fp.stat().st_size > 0:
+                paths.append(fp)
+        except Exception:
+            continue
+    return paths
+
+
+def detect_glitches(video: str | Path) -> dict:
+    """Scan a video with ffmpeg blackdetect + freezedetect + volumedetect."""
+    flags = 0x08000000 if sys.platform == "win32" else 0
+    info = probe(video)
+    vf = "blackdetect=d=0.30:pix_th=0.10,freezedetect=n=-50dB:d=1.20"
+    cmd = [ffmpeg(), "-hide_banner", "-i", str(video), "-vf", vf]
+    if info["has_audio"]:
+        cmd += ["-af", "volumedetect"]
+    cmd += ["-f", "null", "-"]
+    p = subprocess.run(cmd, capture_output=True, creationflags=flags)
+    txt = p.stderr.decode("utf-8", "ignore")
+
+    blacks = []
+    for m in re.finditer(r"black_start:([\d.]+)\s+black_end:([\d.]+)\s+black_duration:([\d.]+)", txt):
+        blacks.append({"start": float(m.group(1)), "end": float(m.group(2)), "duration": float(m.group(3))})
+
+    freezes = []
+    starts = [float(x) for x in re.findall(r"lavfi\.freezedetect\.freeze_start:\s*([\d.]+)", txt)]
+    ends = [float(x) for x in re.findall(r"lavfi\.freezedetect\.freeze_end:\s*([\d.]+)", txt)]
+    durs = [float(x) for x in re.findall(r"lavfi\.freezedetect\.freeze_duration:\s*([\d.]+)", txt)]
+    for i, st in enumerate(starts):
+        en = ends[i] if i < len(ends) else info["duration"]
+        du = durs[i] if i < len(durs) else max(0.0, en - st)
+        freezes.append({"start": round(st, 2), "end": round(en, 2), "duration": round(du, 2)})
+
+    mean_vol = re.search(r"mean_volume:\s*([-\d.]+)\s*dB", txt)
+    max_vol = re.search(r"max_volume:\s*([-\d.]+)\s*dB", txt)
+    return {
+        "duration": info["duration"],
+        "has_audio": info["has_audio"],
+        "black_intervals": blacks,
+        "freeze_intervals": freezes,
+        "mean_volume_db": float(mean_vol.group(1)) if mean_vol else None,
+        "max_volume_db": float(max_vol.group(1)) if max_vol else None,
+    }
 
 
 def srt_time(t: float) -> str:

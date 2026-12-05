@@ -1,0 +1,770 @@
+"""V2 Automated Quality Assurance (QA) Engine, Diagnostic Retry Rewriter & Budget Guardrail.
+
+Implements Spec §5 & §10.1:
+  - 7 QA dimensions:
+      [A] File & stream integrity (ffmpeg / media.probe)
+      [B] Visual Quality (20%)
+      [C] Prompt Adherence (20%)
+      [D] Semantic & State-Transition Consistency across start/mid/end frames (25%)
+      [E] Character & Object Consistency against anchor sheets via VLM (15%, or N/A)
+      [F] Temporal Consistency via ffmpeg blackdetect/freezedetect + multi-frame VLM (10%)
+      [G] Audio-Visual Consistency & speech verification via qwen3.5-omni-plus (10%, lip-sync marked Not Evaluated)
+  - Hard-fail override (corrupt file, state contradiction such as lit lamp when narration says extinguished)
+  - Diagnostic prompt rewriting per retry (never repeating identical requests)
+  - Best-candidate selection across all attempts (including V1 baseline)
+  - Per-project CNY budget circuit breaker (default ¥500)
+"""
+from __future__ import annotations
+
+import base64
+import json
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+import requests
+from PIL import Image
+
+from . import llm, media, settings, store
+from .providers.dashscope import redact_secrets
+
+# Spec §9.3 standard status names
+STATUSES = (
+    "Pending",
+    "Generating",
+    "Processing",
+    "QA Running",
+    "QA Passed",
+    "Failed",
+    "Manual Review",
+    "Completed",
+)
+
+DEFAULT_WEIGHTS = {
+    "visual_quality": 20.0,
+    "prompt_adherence": 20.0,
+    "semantic_consistency": 25.0,
+    "character_consistency": 15.0,
+    "temporal_consistency": 10.0,
+    "audio_visual_consistency": 10.0,
+}
+
+# Estimated DashScope unit prices in CNY (for budget circuit breaker & reporting)
+UNIT_COST_CNY = {
+    "image": 0.20,
+    "video_1080p_per_s": 0.70,
+    "video_720p_per_s": 0.35,
+    "kf2v_per_s": 0.25,
+    "tts": 0.02,
+    "vlm_qa": 0.03,
+    "omni_qa": 0.04,
+    "llm_rewrite": 0.02,
+}
+
+
+class BudgetExceededError(RuntimeError):
+    """Raised when the next API call would exceed the project's CNY budget cap."""
+
+
+# ====================================================================== cost & audit
+def estimate_cost_cny(kind: str, *, duration_s: float = 5.0, resolution: str = "1080P", mode: str = "i2v") -> float:
+    if kind == "image":
+        return UNIT_COST_CNY["image"]
+    if kind == "video":
+        if mode == "kf2v":
+            return round(duration_s * UNIT_COST_CNY["kf2v_per_s"], 3)
+        rate = UNIT_COST_CNY["video_1080p_per_s"] if "1080" in (resolution or "").upper() else UNIT_COST_CNY["video_720p_per_s"]
+        return round(duration_s * rate, 3)
+    return UNIT_COST_CNY.get(kind, 0.02)
+
+
+def get_budget_limit(pid: str, s: dict | None = None) -> float:
+    s = s or settings.load()
+    try:
+        p = store.get(pid)
+        proj_lim = (p.get("cost") or {}).get("limit_cny")
+        if proj_lim is not None and float(proj_lim) > 0:
+            return float(proj_lim)
+    except Exception:
+        pass
+    return float(s.get("budget_limit_cny") or 500.0)
+
+
+def check_budget(pid: str, next_cost_cny: float, s: dict | None = None) -> float:
+    """Verify spending `next_cost_cny` stays within project budget; returns current spent."""
+    s = s or settings.load()
+    limit = get_budget_limit(pid, s)
+    p = store.get(pid)
+    spent = float((p.get("cost") or {}).get("spent_cny") or 0.0)
+    if spent + next_cost_cny > limit:
+        raise BudgetExceededError(
+            f"触发项目预算熔断：当前已累计约 ¥{spent:.2f}，本次预计 ¥{next_cost_cny:.2f}，超出上限 ¥{limit:.2f}"
+        )
+    return spent
+
+
+def record_cost_and_call(pid: str, cost_cny: float, call_record: dict | None = None) -> dict:
+    """Thread-safely accumulate estimated CNY cost and append sanitized API audit record."""
+    with store.edit(pid) as p:
+        cost = p.setdefault("cost", {"spent_cny": 0.0, "limit_cny": get_budget_limit(pid), "calls": 0})
+        cost["spent_cny"] = round(float(cost.get("spent_cny") or 0.0) + max(0.0, float(cost_cny)), 4)
+        cost["calls"] = int(cost.get("calls") or 0) + 1
+        if call_record:
+            clean = dict(call_record)
+            if "error_reason" in clean:
+                clean["error_reason"] = redact_secrets(str(clean["error_reason"]))[:300]
+            clean["est_cost_cny"] = round(float(cost_cny), 4)
+            p.setdefault("api_calls", []).append(clean)
+        return dict(cost)
+
+
+# ====================================================================== scoring math
+def compute_weighted_score(dims: dict[str, float | None], *, hard_fail: bool = False,
+                           threshold: float = 80.0, weights: dict[str, float] | None = None) -> dict:
+    """Normalize weights over applicable (non-None) dimensions and apply hard-fail override."""
+    wmap = weights or DEFAULT_WEIGHTS
+    active_w = 0.0
+    weighted_sum = 0.0
+    normalized_dims: dict[str, float | None] = {}
+    na_dims: list[str] = []
+
+    for k, w in wmap.items():
+        val = dims.get(k)
+        if val is None:
+            normalized_dims[k] = None
+            na_dims.append(k)
+        else:
+            clamped = round(max(0.0, min(100.0, float(val))), 1)
+            normalized_dims[k] = clamped
+            active_w += w
+            weighted_sum += clamped * w
+
+    total = round(weighted_sum / active_w, 1) if active_w > 0 else 0.0
+    passed = (not hard_fail) and (total >= float(threshold))
+    return {
+        "total_score": total,
+        "threshold": float(threshold),
+        "passed": passed,
+        "hard_fail": bool(hard_fail),
+        "dimensions": normalized_dims,
+        "na_dimensions": na_dims,
+    }
+
+
+def shot_expects_darkness(shot: dict) -> bool:
+    txt = " ".join(str(shot.get(k) or "") for k in ("action", "video_prompt", "narration", "transition"))
+    return any(kw in txt for kw in ("熄灭", "灯塔熄", "彻底灭", "纯粹黑暗", "漆黑", "黑场", "渐暗", "淡入", "淡出"))
+
+
+def shot_has_state_transition(shot: dict) -> bool:
+    txt = " ".join(str(shot.get(k) or "") for k in ("action", "video_prompt", "narration"))
+    return any(kw in txt for kw in ("熄灭", "灯塔熄", "点燃", "亮起", "撞开", "冲进", "滑倒", "跃出", "渐暗"))
+
+
+# ====================================================================== [A] file checks
+def check_image_file(path: str | Path) -> tuple[bool, dict, list[str]]:
+    p = Path(path)
+    if not p.exists():
+        return False, {"exists": False}, ["图片文件不存在"]
+    sz = p.stat().st_size
+    if sz < 512:
+        return False, {"exists": True, "bytes": sz}, [f"图片文件过小（{sz} bytes）"]
+    try:
+        with Image.open(p) as im:
+            im.verify()
+        with Image.open(p) as im2:
+            w, h = im2.size
+    except Exception as e:
+        return False, {"exists": True, "bytes": sz}, [f"图片解码失败: {e}"]
+    if w < 64 or h < 64:
+        return False, {"exists": True, "bytes": sz, "width": w, "height": h}, [f"图片分辨率异常: {w}x{h}"]
+    return True, {"exists": True, "bytes": sz, "width": w, "height": h}, []
+
+
+def check_video_file(path: str | Path, expected_duration: float | None = None) -> tuple[bool, dict, list[str]]:
+    p = Path(path)
+    if not p.exists():
+        return False, {"exists": False}, ["视频文件不存在"]
+    sz = p.stat().st_size
+    if sz < 4096:
+        return False, {"exists": True, "bytes": sz}, [f"视频文件过小（{sz} bytes）"]
+    info = media.probe(p)
+    issues = []
+    if info["duration"] <= 0.5 or info["width"] <= 0 or info["height"] <= 0:
+        issues.append(f"视频流无法正常解码或元数据异常: {info}")
+        return False, {"exists": True, "bytes": sz, **info}, issues
+    if expected_duration and info["duration"] < max(1.5, expected_duration * 0.45):
+        issues.append(f"视频时长（{info['duration']:.2f}s）明显短于预期（{expected_duration:.1f}s）")
+        return False, {"exists": True, "bytes": sz, **info}, issues
+    return True, {"exists": True, "bytes": sz, **info}, issues
+
+
+# ====================================================================== keyframe QA
+KEYFRAME_QA_PROMPT = """你是严谨的影视视觉质检评委（QA Judge）。
+第 1 张图是当前分镜生成的【首帧静态图（t=0 初始瞬间）】；后续图片依次是该镜头关联的【主体设定参考锚点图】：{ref_names}。
+
+【分镜信息】
+- 镜头编号：{shot_id}（景别：{shot_size}，角度：{angle}）
+- 分镜动作描述：{action}
+- 首帧提示词：{image_prompt}
+- 旁白：{narration}
+- 台词：{dialogue}
+
+【重要评判原则】
+1. 首帧静态图代表镜头**第 0 秒的起始状态**！如果剧情描述的是“光束旋转两圈后熄灭”“火柴划燃后点亮煤油灯”等过程，首帧展示初始状态（如灯还亮着、刚拿火柴准备点）是完全正确合理的，不要误判为矛盾！
+2. 对照参考锚点图核查角色（脸型、年龄感、发型、服装颜色款式）、场景结构、关键道具外观是否一致，以及人物姿态/空间关系是否符合分镜起始动作。
+3. 检查清晰度、构图、是否有畸形手指/多余肢体、乱码文字或水印。
+
+请严格只输出一个合法 JSON 对象（0-100 分制）：
+{{
+  "visual_quality": 0到100整数,
+  "prompt_adherence": 0到100整数,
+  "semantic_consistency": 0到100整数,
+  "character_consistency": {char_field_hint},
+  "severe_defect": true或false（仅当画面严重崩坏、严重乱码水印或主体完全错误时为true）,
+  "issues": ["具体问题1", "具体问题2"],
+  "fix_prompt": "若总分低于85或有问题，给出具体的中文首帧修改指令；否则填空字符串"
+}}"""
+
+
+def evaluate_keyframe(pid: str | None, project: dict, shot: dict, keyframe_path: str | Path,
+                      ref_paths: list[str | Path] | None = None, ref_names: list[str] | None = None,
+                      threshold: float | None = None) -> dict:
+    s = settings.load()
+    threshold = float(threshold if threshold is not None else s.get("qa_threshold", 80))
+    ok_file, file_info, file_issues = check_image_file(keyframe_path)
+    if not ok_file:
+        scored = compute_weighted_score(
+            {"visual_quality": 0, "prompt_adherence": 0, "semantic_consistency": 0,
+             "character_consistency": None, "temporal_consistency": None, "audio_visual_consistency": None},
+            hard_fail=True, threshold=threshold,
+        )
+        return {
+            **scored,
+            "stage": "keyframe",
+            "file_check": {"passed": False, **file_info},
+            "hard_fail_reasons": file_issues,
+            "issues": file_issues,
+            "fix_prompt": shot.get("image_prompt") or shot.get("action", ""),
+            "not_evaluated": ["temporal_consistency", "audio_visual_consistency"],
+            "ts": time.time(),
+        }
+
+    refs = [Path(r) for r in (ref_paths or []) if Path(r).exists()][:4]
+    names = list(ref_names or [])[:len(refs)]
+    has_refs = bool(refs)
+
+    if pid:
+        check_budget(pid, UNIT_COST_CNY["vlm_qa"], s)
+    prompt = KEYFRAME_QA_PROMPT.format(
+        ref_names="、".join(names) if names else "无参考锚点",
+        shot_id=shot.get("id", ""),
+        shot_size=shot.get("shot_size", ""),
+        angle=shot.get("angle", ""),
+        action=shot.get("action", ""),
+        image_prompt=shot.get("image_prompt", ""),
+        narration=shot.get("narration") or "无",
+        dialogue=(f"{shot.get('speaker', '')}：{shot.get('dialogue')}" if shot.get("dialogue") else "无"),
+        char_field_hint="0到100整数" if has_refs else "null",
+    )
+    res = llm.vision_json(prompt, [keyframe_path] + refs)
+    if pid:
+        record_cost_and_call(pid, UNIT_COST_CNY["vlm_qa"], {
+            "ts": round(time.time(), 3), "request_type": "vlm_qa_keyframe",
+            "model": s.get("vl_model", "qwen3-vl-plus"), "shot_id": shot.get("id"), "final_status": "succeeded",
+        })
+
+    severe = bool(res.get("severe_defect", False))
+    dims = {
+        "visual_quality": res.get("visual_quality", 75),
+        "prompt_adherence": res.get("prompt_adherence", 75),
+        "semantic_consistency": res.get("semantic_consistency", 75),
+        "character_consistency": res.get("character_consistency") if has_refs else None,
+        "temporal_consistency": None,
+        "audio_visual_consistency": None,
+    }
+    scored = compute_weighted_score(dims, hard_fail=severe, threshold=threshold)
+    issues = [str(x) for x in (res.get("issues") or []) if x]
+    hard_reasons = ["存在严重视觉崩坏或主体完全错误"] if severe else []
+    return {
+        **scored,
+        "stage": "keyframe",
+        "score": max(1, min(10, round(scored["total_score"] / 10))),  # backward-compatible 1..10 field
+        "file_check": {"passed": True, **file_info},
+        "consistency_method": "vlm_reference_comparison" if has_refs else "N/A",
+        "hard_fail_reasons": hard_reasons,
+        "issues": issues,
+        "fix": str(res.get("fix_prompt") or ""),
+        "fix_prompt": str(res.get("fix_prompt") or ""),
+        "not_evaluated": ["temporal_consistency", "audio_visual_consistency"],
+        "ts": time.time(),
+    }
+
+
+# ====================================================================== [G] Omni audio check
+def evaluate_audio_omni(pid: str | None, audio_source: str | Path, *, expected_speech: str = "",
+                        action: str = "", pure_non_vocal: bool = False) -> dict:
+    """Inspect an audio/video file's sound track with qwen3.5-omni-plus via streaming compatible API."""
+    s = settings.load()
+    key = settings.llm_key(s)
+    if not key:
+        return {"evaluated": False, "score": None, "issues": ["未配置密钥，音频理解未执行"], "lip_sync": "Not Evaluated"}
+
+    src = Path(audio_source)
+    if not src.exists():
+        return {"evaluated": False, "score": 0.0, "issues": ["待检音频文件不存在"], "lip_sync": "Not Evaluated"}
+
+    # Convert to compact 16kHz mono mp3 snippet in temp/qa dir so video files upload fast
+    tmp_mp3 = src.parent / f"_qa_aud_{src.stem}.mp3"
+    try:
+        media.run(["-i", src, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", "-t", "25", tmp_mp3])
+        b64 = base64.b64encode(tmp_mp3.read_bytes()).decode()
+    except Exception as e:
+        return {"evaluated": False, "score": None, "issues": [f"提取音轨失败: {e}"], "lip_sync": "Not Evaluated"}
+    finally:
+        try:
+            tmp_mp3.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    if pure_non_vocal:
+        ask = (
+            "请仔细听这段背景配乐或纯音效音频，只输出合法 JSON："
+            '{"has_speech": true或false（是否有人开口说话/朗读文字）, "transcript": "若有人声请转写，否则空字符串", '
+            '"description": "简述听到的乐器或音效", "score": 0到100整数（纯正自然无人声给高分，混入人声念词给0分）, "issues": []}'
+        )
+    else:
+        ask = (
+            f"当前镜头画面动作：{action}\n"
+            f"预期台词或旁白文本：{expected_speech or '（无台词，仅环境音）'}\n"
+            "请听这段音频并只输出合法 JSON："
+            '{"has_speech": true或false, "transcript": "实际听到的说话内容（无则空）", '
+            '"speech_matches": true或false（有预期文本时语义/字面是否基本一致且未被截断；无预期文本时填true）, '
+            '"truncated": true或false（语音是否在句子中途突兀截断）, '
+            '"sound_description": "简述听到的声音/环境音", "score": 0到100整数, "issues": ["发现的问题"]}'
+        )
+
+    models = [s.get("omni_model", "qwen3.5-omni-plus")] + list(s.get("omni_fallback_models") or ["qwen3.8-omni-flash"])
+    base = settings.llm_base(s)
+    if pid:
+        check_budget(pid, UNIT_COST_CNY["omni_qa"], s)
+
+    for m in dict.fromkeys(x for x in models if x):
+        payload = {
+            "model": m,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_audio", "input_audio": {"data": f"data:;base64,{b64}", "format": "mp3"}},
+                    {"type": "text", "text": ask},
+                ],
+            }],
+            "stream": True,
+        }
+        try:
+            r = requests.post(
+                f"{base}/chat/completions",
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json=payload,
+                timeout=90,
+                stream=True,
+            )
+            if r.status_code != 200:
+                continue
+            chunks = []
+            for line in r.iter_lines(decode_unicode=True):
+                if not line or not line.startswith("data:"):
+                    continue
+                d = line[5:].strip()
+                if d == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(d)
+                    delta = ((obj.get("choices") or [{}])[0].get("delta") or {}).get("content")
+                    if delta:
+                        chunks.append(delta)
+                except Exception:
+                    pass
+            raw_txt = "".join(chunks)
+            parsed = llm.parse_json(raw_txt)
+            if pid:
+                record_cost_and_call(pid, UNIT_COST_CNY["omni_qa"], {
+                    "ts": round(time.time(), 3), "request_type": "omni_audio_qa", "model": m, "final_status": "succeeded",
+                })
+            parsed["evaluated"] = True
+            parsed["model"] = m
+            parsed["lip_sync"] = "Not Evaluated"
+            return parsed
+        except Exception:
+            continue
+
+    return {"evaluated": False, "score": None, "issues": ["Omni 音频评委暂不可用"], "lip_sync": "Not Evaluated"}
+
+
+# ====================================================================== full 7-dim video QA
+VIDEO_QA_PROMPT = """你是严格的电影成片分镜质检评委（Multi-Frame Video QA Judge）。
+输入图像说明：
+- 前 {n_frames} 张图是按时间顺序从同一个分镜视频中均匀截取的关键帧：**图1=首帧（约0.15s） → 中间过程帧 → 图{n_frames}=视频最后一帧（末尾结束态）**。
+- 第 {ref_start} 张起（如有）是该镜头绑定的【角色/场景/道具设定参考图】：{ref_names}。
+
+【分镜剧本与任务要求】
+- 镜头编号：{shot_id}（景别：{shot_size}，角度：{angle}，运镜：{movement}，目标时长：{duration}s）
+- 剧本动作要求（action）：{action}
+- 视频运动提示词（video_prompt）：{video_prompt}
+- 旁白（narration）：{narration}
+- 角色台词（dialogue）：{dialogue}
+
+【六大核心核查指令（极其重要，禁止放水）】
+1. **首尾状态变化与语义一致性（semantic_consistency & state_contradiction）**：
+   - 仔细对比【图1（首帧）】到【图{n_frames}（末尾帧）】的状态演变！
+   - 如果剧本动作或旁白明确描述了状态转变——例如：**“光束旋转后骤然熄灭、四周陷入纯粹黑暗 / 爷爷的灯塔熄了”**、**“划燃火柴点燃煤油灯亮起暖光”**、**“红日跃出后画面缓慢渐暗至黑场”**、**“推门冲入暴雨”**：
+     你必须检查**末尾帧（图{n_frames}）是否真正完成了目标末态**！
+     例如：若旁白说“灯塔熄了/光束骤然熄灭”，但图{n_frames}（末尾帧）里灯塔顶端依然射出明亮光束或灯室依然通明，属于**直接语义矛盾**，必须将 `state_contradiction` 设为 `true`，并将 `semantic_consistency` 打 `<= 30` 分！
+2. **画面质量（visual_quality）**：清晰度、光影质感、构图美感、是否存在肢体/手指畸形、五官崩坏、乱码文字或异常伪影。
+3. **提示词遵循度（prompt_adherence）**：主体动作、情绪神态（如流泪微笑、痛苦捂胸滑倒、咬牙推透镜、船身急转避礁）、景别角度是否真正拍出来了，还是人物站着不动/动作缺失。
+4. **角色与道具一致性（character_consistency）**：对照后面的设定参考图检查角色脸部年龄、发型、标志性服装（如小禾明黄雨衣、陈伯深蓝水手外套）、场景与道具（红色小渔船、老式煤油灯）是否一致。（若无参考图则填 null）
+5. **时间连续性（temporal_consistency）**：从图1到图{n_frames}之间主体是否连贯自然，有无无故瞬移、人物突然换脸变形、道具凭空消失或突兀跳变。
+
+请严格只输出一个合法 JSON 对象：
+{{
+  "visual_quality": 0到100整数,
+  "prompt_adherence": 0到100整数,
+  "semantic_consistency": 0到100整数,
+  "character_consistency": {char_field_hint},
+  "temporal_consistency": 0到100整数,
+  "state_contradiction": true或false（存在画面与旁白/剧本目标末态直接矛盾时必须为true）,
+  "severe_defect": true或false（严重画面崩坏/严重穿帮时为true）,
+  "frame_progression": "一句话客观描述图1首帧到图{n_frames}末帧实际看到的变化（特别是灯光/动作/表情状态）",
+  "issues": ["具体问题1", "具体问题2"],
+  "fix_suggestion": "若未达85分或存在矛盾，给出具体可执行的改进方案（如首帧怎么改、尾帧应是什么画面、视频动态怎么写）；达标则填空字符串"
+}}"""
+
+
+def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: str | Path,
+                        ref_paths: list[str | Path] | None = None, ref_names: list[str] | None = None,
+                        threshold: float | None = None, check_audio: bool = True) -> dict:
+    """Run the full 7-dimension QA check on one shot's video."""
+    s = settings.load()
+    threshold = float(threshold if threshold is not None else s.get("qa_threshold", 80))
+    sid = shot.get("id", "S00")
+    vpath = Path(video_path)
+
+    # [A] File check
+    ok_file, file_info, file_issues = check_video_file(vpath, expected_duration=float(shot.get("duration") or 4))
+    if not ok_file:
+        scored = compute_weighted_score(
+            {k: 0.0 for k in DEFAULT_WEIGHTS}, hard_fail=True, threshold=threshold
+        )
+        return {
+            **scored,
+            "stage": "video",
+            "file_check": {"passed": False, **file_info},
+            "state_contradiction": False,
+            "hard_fail_reasons": file_issues,
+            "issues": file_issues,
+            "fix_suggestion": "重新生成视频文件",
+            "not_evaluated": ["lip_sync"],
+            "ts": time.time(),
+        }
+
+    # [F-tech] FFmpeg blackdetect / freezedetect scan
+    glitches = media.detect_glitches(vpath)
+    dur = glitches["duration"] or file_info["duration"]
+    allows_dark = shot_expects_darkness(shot)
+    unexpected_blacks = []
+    for b in glitches["black_intervals"]:
+        if allows_dark and (b["start"] <= 0.8 or b["end"] >= dur - 2.2):
+            continue
+        if b["duration"] >= 0.5:
+            unexpected_blacks.append(b)
+    severe_freezes = [
+        f for f in glitches["freeze_intervals"]
+        if f["duration"] >= max(2.4, dur * 0.72) and "固定" not in (shot.get("movement") or "")
+    ]
+
+    # Sample 4 chronological frames (start -> 33% -> 67% -> end)
+    frames_dir = (store.project_dir(pid) / "qa_frames" / f"{sid}_{vpath.stem}") if pid else (vpath.parent / f"_qa_{sid}")
+    frames = media.sample_frames(vpath, frames_dir, prefix=sid, count=4)
+    if len(frames) < 2:
+        scored = compute_weighted_score(
+            {k: 0.0 for k in DEFAULT_WEIGHTS}, hard_fail=True, threshold=threshold
+        )
+        return {
+            **scored,
+            "stage": "video",
+            "file_check": {"passed": False, **file_info},
+            "state_contradiction": False,
+            "hard_fail_reasons": ["无法从视频抽取有效首尾关键帧"],
+            "issues": ["无法从视频抽取有效首尾关键帧"],
+            "fix_suggestion": "重新生成视频",
+            "not_evaluated": ["lip_sync"],
+            "ts": time.time(),
+        }
+
+    refs = [Path(r) for r in (ref_paths or []) if Path(r).exists()][:4]
+    names = list(ref_names or [])[:len(refs)]
+    has_refs = bool(refs)
+
+    if pid:
+        check_budget(pid, UNIT_COST_CNY["vlm_qa"], s)
+
+    vlm_prompt = VIDEO_QA_PROMPT.format(
+        n_frames=len(frames),
+        ref_start=len(frames) + 1,
+        ref_names="、".join(names) if names else "无",
+        shot_id=sid,
+        shot_size=shot.get("shot_size", ""),
+        angle=shot.get("angle", ""),
+        movement=shot.get("movement", ""),
+        duration=shot.get("duration", 5),
+        action=shot.get("action", ""),
+        video_prompt=shot.get("video_prompt", ""),
+        narration=shot.get("narration") or "无",
+        dialogue=(f"{shot.get('speaker', '')}：{shot.get('dialogue')}" if shot.get("dialogue") else "无"),
+        char_field_hint="0到100整数" if has_refs else "null",
+    )
+    vlm_res = llm.vision_json(vlm_prompt, list(frames) + refs)
+    if pid:
+        record_cost_and_call(pid, UNIT_COST_CNY["vlm_qa"], {
+            "ts": round(time.time(), 3), "request_type": "vlm_qa_video",
+            "model": s.get("vl_model", "qwen3-vl-plus"), "shot_id": sid, "final_status": "succeeded",
+        })
+
+    issues = [str(x) for x in (vlm_res.get("issues") or []) if x]
+    temp_score = float(vlm_res.get("temporal_consistency", 80))
+    if unexpected_blacks:
+        temp_score = max(0.0, temp_score - 35.0)
+        issues.append(f"FFmpeg 检测到非预期黑屏区间: {unexpected_blacks}")
+    if severe_freezes:
+        temp_score = max(0.0, temp_score - 25.0)
+        issues.append(f"FFmpeg 检测到长时画面冻结: {severe_freezes}")
+
+    # [G] Audio-Visual Consistency
+    av_score: float | None = None
+    audio_detail: dict[str, Any] = {"lip_sync": "Not Evaluated"}
+    not_evaluated = ["lip_sync"]
+
+    dlg_text = (shot.get("dialogue") or "").strip()
+    narr_text = (shot.get("narration") or "").strip()
+    expected_total_voice = 0.0
+    if dlg_text and shot.get("audio") and pid:
+        ap = store.abspath(pid, shot["audio"])
+        if ap.exists():
+            expected_total_voice += shot.get("audio_len") or media.wav_duration(ap)
+    if narr_text and shot.get("narr_audio") and pid:
+        np_ = store.abspath(pid, shot["narr_audio"])
+        if np_.exists():
+            expected_total_voice += shot.get("narr_audio_len") or media.wav_duration(np_)
+
+    if dlg_text or narr_text:
+        av_score = 88.0
+        # Check voice duration vs video/shot duration
+        avail_dur = max(float(shot.get("duration") or 0), dur)
+        if expected_total_voice > avail_dur + 0.5:
+            av_score -= 25.0
+            issues.append(f"配音总时长（{expected_total_voice:.1f}s）超出镜头时长（{avail_dur:.1f}s），存在截断风险")
+        if check_audio and pid:
+            # Inspect spoken track (video itself if video_has_voice, else narr_audio / audio)
+            target_audio: Path | None = None
+            target_text = ""
+            if dlg_text and shot.get("video_has_voice") and glitches["has_audio"]:
+                target_audio = vpath
+                target_text = dlg_text
+            elif dlg_text and shot.get("audio"):
+                target_audio = store.abspath(pid, shot["audio"])
+                target_text = dlg_text
+            elif narr_text and shot.get("narr_audio"):
+                target_audio = store.abspath(pid, shot["narr_audio"])
+                target_text = narr_text
+            if target_audio and target_audio.exists():
+                omni = evaluate_audio_omni(pid, target_audio, expected_speech=target_text, action=shot.get("action", ""))
+                audio_detail = omni
+                if omni.get("evaluated") and omni.get("score") is not None:
+                    av_score = min(av_score, float(omni["score"])) if expected_total_voice > avail_dur + 0.5 else float(omni["score"])
+                    if omni.get("truncated"):
+                        av_score = min(av_score, 55.0)
+                        issues.append("音频评委检测到人声在句中突兀截断")
+                    if omni.get("speech_matches") is False:
+                        av_score = min(av_score, 60.0)
+                        issues.extend(str(x) for x in (omni.get("issues") or ["语音内容与剧本台词/旁白不一致"]))
+    elif glitches["has_audio"]:
+        # Ambient-only native audio clip: check volume sanity
+        mv = glitches.get("mean_volume_db")
+        av_score = 85.0 if (mv is None or mv > -55.0) else 72.0
+        audio_detail = {"evaluated": True, "mode": "ffmpeg_volume_check", "mean_volume_db": mv, "lip_sync": "N/A"}
+        not_evaluated = []
+    else:
+        av_score = None
+        not_evaluated.append("audio_visual_consistency")
+
+    state_contradiction = bool(vlm_res.get("state_contradiction", False))
+    severe_defect = bool(vlm_res.get("severe_defect", False))
+    hard_fail = state_contradiction or severe_defect or len(unexpected_blacks) >= 2
+    hard_reasons = []
+    if state_contradiction:
+        hard_reasons.append("画面首尾状态与旁白/剧本事件发生直接矛盾（state_contradiction）")
+    if severe_defect:
+        hard_reasons.append("存在严重视觉崩坏或穿帮（severe_defect）")
+    if len(unexpected_blacks) >= 2:
+        hard_reasons.append("视频存在多段异常黑屏故障")
+
+    dims = {
+        "visual_quality": vlm_res.get("visual_quality", 75),
+        "prompt_adherence": vlm_res.get("prompt_adherence", 75),
+        "semantic_consistency": vlm_res.get("semantic_consistency", 75),
+        "character_consistency": vlm_res.get("character_consistency") if has_refs else None,
+        "temporal_consistency": temp_score,
+        "audio_visual_consistency": av_score,
+    }
+    scored = compute_weighted_score(dims, hard_fail=hard_fail, threshold=threshold)
+    sampled_rel = [store.rel(pid, fp) if pid else str(fp) for fp in frames]
+
+    return {
+        **scored,
+        "stage": "video",
+        "score": max(1, min(10, round(scored["total_score"] / 10))),
+        "state_contradiction": state_contradiction,
+        "severe_defect": severe_defect,
+        "hard_fail_reasons": hard_reasons,
+        "file_check": {"passed": True, **file_info},
+        "glitches": glitches,
+        "audio_check": audio_detail,
+        "consistency_method": "vlm_reference_comparison" if has_refs else "N/A",
+        "not_evaluated": not_evaluated,
+        "sampled_frames": sampled_rel,
+        "frame_progression": str(vlm_res.get("frame_progression") or ""),
+        "issues": issues,
+        "fix_suggestion": str(vlm_res.get("fix_suggestion") or ""),
+        "ts": time.time(),
+    }
+
+
+# ====================================================================== diagnostic prompt rewriter
+REWRITE_SYS = """你是「万镜」AI 视频团队的高级修复导演（Diagnostic Prompt Rewriter）。
+一个分镜在自动化 QA 质检中未达标。请根据【原始分镜要求】、【质检发现的具体缺陷】和【修复建议】，针对性地重写提示词，确保下一次生成彻底解决这些问题！
+
+重写铁律：
+1. 角色、场景、道具必须使用中文书名号或方括号如【陈伯】【小禾】【暴风雨夜海边悬崖灯塔外景】精准指代锚点，并写明关键外观特征（不要用泛化的英文提示词丢失锚点绑定！）。
+2. `image_prompt`（80-160字中文）：清晰描述镜头第 0 秒的**起始构图、人物准确姿态/表情/视线方向、光影与道具位置**，直接修正之前首帧缺失的元素（例如手指清晰自然、清晰的泪珠、准确的跪姿/滑倒动势等）。
+3. `video_prompt`（50-100字中文）：清晰描述镜头在这几秒内的动作演变；若有角色画内台词，末尾保留「【角色名】开口说话，口型自然」。
+4. **首尾帧受控模式判断（`use_end_frame`）**：
+   - 当且仅当该镜头**没有画内角色口型台词（dialogue 为空）**，且剧情存在强烈的首尾状态翻转（例如：**灯塔光束旋转后骤然熄灭陷入黑暗**、**红日升起后渐暗至黑场**），而普通图生视频未能完成末态切换时，将 `use_end_frame` 设为 `true`，并给出详细的 `end_image_prompt`（100字中文，保持与首帧完全相同的机位角度与建筑主体结构，但呈现目标结束状态，如灯塔顶灯室完全熄灭漆黑无光束、仅闪电映出悬崖海浪轮廓）！
+   - 若镜头有角色对白（需要口型驱动 `driving_audio`），`use_end_frame` 必须为 `false`。
+5. 补充针对性的 `negative_prompt`（不超过80字，针对畸形手指、错误光源、多余人物、文字水印等）。
+
+只输出合法 JSON：
+{
+  "diagnosis": "一句话总结失败根因与本次调整策略",
+  "rerender_keyframe": true或false（若首帧构图/姿态/人物本身有问题则true；若首帧很好仅视频动态或末态不对则false）,
+  "image_prompt": "重写后的中文首帧提示词",
+  "video_prompt": "重写后的中文视频动态提示词",
+  "use_end_frame": true或false,
+  "end_image_prompt": "当use_end_frame为true时填写末帧画面提示词，否则填空字符串",
+  "negative_prompt": "针对性负向提示词"
+}"""
+
+
+def diagnose_and_rewrite(pid: str | None, project: dict, shot: dict, qa_result: dict, attempt_num: int) -> dict:
+    """Produce a mutated, targeted set of prompts/params based on QA failure reasons."""
+    s = settings.load()
+    anchors = [
+        {"type": a["type"], "name": a["name"], "look": a.get("visual_prompt") or a.get("description", "")}
+        for a in project.get("anchors", [])
+        if a["name"] in (shot.get("characters") or []) + [shot.get("scene")] + (shot.get("props") or [])
+    ]
+    prev_img_p = shot.get("image_prompt") or shot.get("action", "")
+    prev_vid_p = shot.get("video_prompt") or shot.get("action", "")
+    has_dialogue = bool((shot.get("dialogue") or "").strip())
+
+    user_msg = json.dumps({
+        "attempt_num": attempt_num,
+        "shot": {
+            "id": shot.get("id"),
+            "shot_size": shot.get("shot_size"),
+            "angle": shot.get("angle"),
+            "movement": shot.get("movement"),
+            "duration": shot.get("duration"),
+            "action": shot.get("action"),
+            "narration": shot.get("narration"),
+            "dialogue": shot.get("dialogue"),
+            "speaker": shot.get("speaker"),
+            "current_image_prompt": prev_img_p,
+            "current_video_prompt": prev_vid_p,
+        },
+        "anchors": anchors,
+        "qa_failure": {
+            "total_score": qa_result.get("total_score"),
+            "dimensions": qa_result.get("dimensions"),
+            "state_contradiction": qa_result.get("state_contradiction"),
+            "frame_progression": qa_result.get("frame_progression"),
+            "issues": qa_result.get("issues"),
+            "fix_suggestion": qa_result.get("fix_suggestion") or qa_result.get("fix"),
+        },
+    }, ensure_ascii=False)
+
+    plan: dict[str, Any] = {}
+    try:
+        if pid:
+            check_budget(pid, UNIT_COST_CNY["llm_rewrite"], s)
+        plan = llm.chat_json(REWRITE_SYS, user_msg, temperature=0.4 + 0.1 * attempt_num)
+        if pid:
+            record_cost_and_call(pid, UNIT_COST_CNY["llm_rewrite"], {
+                "ts": round(time.time(), 3), "request_type": "llm_qa_rewrite",
+                "model": s.get("llm_model", ""), "shot_id": shot.get("id"), "final_status": "succeeded",
+            })
+    except BudgetExceededError:
+        raise
+    except Exception:
+        fix_txt = qa_result.get("fix_suggestion") or qa_result.get("fix") or "；".join(qa_result.get("issues") or [])
+        plan = {
+            "diagnosis": f"规则回退改写（第{attempt_num}次重试）",
+            "rerender_keyframe": True,
+            "image_prompt": f"{shot.get('action', '')}。重点修正：{fix_txt}",
+            "video_prompt": f"{prev_vid_p} 严格表现：{fix_txt}",
+            "use_end_frame": bool(qa_result.get("state_contradiction") and not has_dialogue),
+            "end_image_prompt": f"与首帧同机位同场景【{shot.get('scene','')}】，呈现动作结束后的最终状态：{shot.get('action','')}" if (qa_result.get("state_contradiction") and not has_dialogue) else "",
+            "negative_prompt": "畸形手指，多余肢体，画面静止，乱码文字，水印，模糊失真",
+        }
+
+    if has_dialogue:
+        plan["use_end_frame"] = False
+        plan["end_image_prompt"] = ""
+
+    # Spec §5.4: Never submit an identical prompt on retry
+    new_img_p = (plan.get("image_prompt") or prev_img_p).strip()
+    new_vid_p = (plan.get("video_prompt") or prev_vid_p).strip()
+    fix_hint = (qa_result.get("fix_suggestion") or "；".join((qa_result.get("issues") or [])[:2]))[:80]
+    if new_img_p == prev_img_p:
+        new_img_p = f"{new_img_p}（第{attempt_num}次细节强化：{fix_hint or '主体清晰、动作精准'}）"
+    if new_vid_p == prev_vid_p:
+        new_vid_p = f"{new_vid_p}（第{attempt_num}次动态强化：{fix_hint or '动作自然连贯到底'}）"
+
+    plan["image_prompt"] = new_img_p
+    plan["video_prompt"] = new_vid_p
+    plan.setdefault("rerender_keyframe", True)
+    plan.setdefault("negative_prompt", "")
+    return plan
+
+
+# ====================================================================== best candidate selector
+def pick_best_attempt(attempts: list[dict], project_dir: Path | None = None) -> dict | None:
+    """Choose the highest-quality valid candidate (non-hard-fail strictly beats hard-fail; never blindly pick latest)."""
+    valid = []
+    for a in attempts:
+        rel_p = a.get("path") or ""
+        if project_dir and rel_p:
+            if not (project_dir / rel_p).exists():
+                continue
+        valid.append(a)
+    if not valid:
+        return None
+
+    def rank_key(item: dict) -> tuple:
+        q = item.get("qa") or {}
+        not_hard = 0 if q.get("hard_fail", False) else 1
+        passed = 1 if q.get("passed", False) else 0
+        score = float(q.get("total_score", 0.0))
+        return (not_hard, passed, score, -int(item.get("attempt", 0)))
+
+    return max(valid, key=rank_key)

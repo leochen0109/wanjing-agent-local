@@ -324,6 +324,8 @@ ACTIONS = {
     "render_keyframes": ("摄影 · 生成分镜首帧", lambda r, **k: r.render_keyframes(k.get("ids"), k.get("force", False))),
     "synth": ("配音师 · 合成配音", lambda r, **k: r.synthesize_voice(k.get("ids"), k.get("force", False))),
     "render_videos": ("摄影 · 生成镜头视频", lambda r, **k: r.render_shot_videos(k.get("ids"), k.get("force", False), k.get("mode"))),
+    "review_shots": ("质检 · 全量分镜QA", lambda r, **k: pipeline.review_all_shots(r.pid, k.get("ids"), progress=r.progress)),
+    "remediate_shot": ("质检 · 修复单个分镜", lambda r, **k: pipeline.remediate_shot(r.pid, k["shot_id"], num_candidates=int(k.get("candidates", 1)))),
     "assemble": ("剪辑师 · 合成成片", lambda r, **k: r.assemble_film(k.get("subtitles"))),
     "run_production": ("制片 · 一键成片", lambda r, **k: r.run_production(k.get("from_step", "anchors"))),
 }
