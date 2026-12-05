@@ -68,3 +68,18 @@ def test_playground_demo_from_ui(server, page):
     page.wait_for_selector("#stage-7", timeout=90_000)
     assert page.locator("text=Constraint Violation").count() >= 1
     assert page.locator("text=PASS").count() >= 1
+
+
+def test_language_switch(server, page):
+    page.goto(server + "/", wait_until="networkidle")
+    page.evaluate("localStorage.setItem('ldps-lang', 'en')")
+    page.reload(wait_until="networkidle")
+    page.wait_for_selector("h1:has-text('Overview')")
+    page.locator("button", has_text="中文").click()
+    page.wait_for_selector("h1:has-text('总览')")
+    assert page.locator("text=实时评测台").count() >= 1
+    page.goto(server + "/benchmarks/", wait_until="networkidle")      # the choice is remembered across pages
+    page.wait_for_selector("h1:has-text('基准对比')")
+    page.locator("button", has_text="EN").first.click()
+    page.wait_for_selector("h1:has-text('Benchmark Comparison')")
+    assert page.errors == []

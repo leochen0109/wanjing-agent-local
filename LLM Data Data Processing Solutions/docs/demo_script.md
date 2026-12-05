@@ -1,5 +1,7 @@
 # Demo script (3 minutes)
 
+[English](demo_script.md) | [简体中文](demo_script.zh-CN.md)
+
 Before the demo: `start.bat` (seeded data and three benchmarks exist). Optional: start 万镜 Agent for a REAL run,
 set a DashScope key for the Qwen parser and VLM judge. Everything below also works fully offline.
 

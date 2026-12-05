@@ -125,7 +125,7 @@ def suggest(s: Session, run_id: str) -> list[ImprovementRecord]:
     av = s.get(AgentVersion, run.agent_version_id)
     m = run.metrics or {}
     out = []
-    worst_cat = sorted(m.get("category_success", {}).items(), key=lambda kv: kv[1])[:2]
+    worst_cat = ", ".join(f"{c} {v:.0%}" for c, v in sorted(m.get("category_success", {}).items(), key=lambda kv: kv[1])[:2])
     for fc, cnt in list(m.get("failure_categories", {}).items())[:3]:
         if fc in ("Unclassified",) or cnt < 1:
             continue

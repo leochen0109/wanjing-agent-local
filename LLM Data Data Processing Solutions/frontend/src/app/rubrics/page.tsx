@@ -3,10 +3,12 @@ import Link from "next/link";
 import React, { useEffect, useState } from "react";
 import { Card, Empty, ErrorBox, Loading, PageHead, Status, Toast } from "@/components/ui";
 import { api, fx, setQuery, useApi, useQuery, when } from "@/lib/api";
+import { useT } from "@/lib/i18n";
 
 const VERIF = ["rule:duration", "rule:aspect_ratio", "rule:playable", "rule:resolution", "rule:subtitles", "rule:audio", "vlm:subject", "vlm:setting", "vlm:action", "vlm:style", "vlm:custom"];
 
 export default function Rubrics() {
+  const tr = useT();
   const q = useQuery();
   const taskId = q.get("task");
   const version = q.get("version");
@@ -33,18 +35,18 @@ export default function Rubrics() {
     setErr(undefined);
     try {
       const n = await api(`/rubrics/${rb.id}`, { method: "PUT", body: { criteria: rows, editor: "editor", note } });
-      setToast(`Saved as v${n.version} (draft). Weights normalised to 100. Earlier results keep pointing at v${rb.version}.`);
+      setToast(tr("Saved as v{n} (draft). Weights normalised to 100. Earlier results keep pointing at v{o}.", { n: n.version, o: rb.version }));
       setNote(""); setQuery({ version: String(n.version) }, true);
     } catch (e: any) { setErr(e); }
   }
   async function approve() {
     await api(`/rubrics/${rb.id}/approve`, { body: { approver: "reviewer" } });
-    setToast(`v${rb.version} approved.`); reload();
+    setToast(tr("v{v} approved.", { v: rb.version })); reload();
   }
 
   return (
     <div className="fade-in">
-      <PageHead title="Rubric Editor" sub="Acceptance criteria per task. Edits never mutate a rubric that results reference: saving creates a new version." />
+      <PageHead title={tr("Rubric Editor")} sub={tr("Acceptance criteria per task. Edits never mutate a rubric that results reference: saving creates a new version.")} />
       <div className="flex flex-wrap gap-2 mb-3 items-center">
         <select className="select max-w-[560px]" value={taskId || ""} onChange={(e) => setQuery({ task: e.target.value, version: null })}>
           {(tasks.data || []).filter((t) => !t.hidden).map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}
@@ -56,18 +58,18 @@ export default function Rubrics() {
             ))}
           </div>
         )}
-        {taskId && <Link className="btn btn-sm ml-auto" href={`/tasks/?id=${taskId}`}>Task →</Link>}
+        {taskId && <Link className="btn btn-sm ml-auto" href={`/tasks/?id=${taskId}`}>{tr("Task →")}</Link>}
       </div>
       <ErrorBox error={error || err} />
-      {!taskId ? <Empty>Pick a task.</Empty> : !rb ? <Loading /> : (
+      {!taskId ? <Empty>{tr("Pick a task.")}</Empty> : !rb ? <Loading /> : (
         <Card title={<span className="flex items-center gap-2">Rubric v{rb.version} <Status s={rb.status} /></span>}
-          sub={`${rb.generator} · approved by ${rb.approved_by || "–"} · ${when(rb.created_at)}${rb.note ? ` · “${rb.note}”` : ""}`}
+          sub={tr("{g} · approved by {a} · {t}", { g: rb.generator, a: rb.approved_by || "–", t: when(rb.created_at) }) + (rb.note ? ` · “${rb.note}”` : "")}
           right={<div className="flex gap-2">
-            {rb.status === "draft" && <button className="btn btn-sm" onClick={approve}>Approve v{rb.version}</button>}
+            {rb.status === "draft" && <button className="btn btn-sm" onClick={approve}>{tr("Approve v{v}", { v: rb.version })}</button>}
           </div>}>
           <div className="overflow-auto scroll-thin">
             <table className="tbl">
-              <thead><tr><th>#</th><th>Dimension</th><th>Description</th><th>Expected</th><th>Type</th><th>Verification</th><th className="text-right">Weight</th><th className="text-right">Norm.</th><th></th></tr></thead>
+              <thead><tr><th>#</th><th>{tr("Dimension")}</th><th>{tr("Description")}</th><th>{tr("Expected")}</th><th>{tr("Type")}</th><th>{tr("Verification")}</th><th className="text-right">{tr("Weight")}</th><th className="text-right">{tr("Norm.")}</th><th></th></tr></thead>
               <tbody>
                 {rows.map((r, i) => (
                   <tr key={i}>
@@ -77,7 +79,7 @@ export default function Rubrics() {
                     <td><input className="input w-[110px] mono" value={r.expected} onChange={(e) => set(i, "expected", e.target.value)} /></td>
                     <td>
                       <select className="select w-[86px]" value={r.type} onChange={(e) => set(i, "type", e.target.value)}>
-                        <option value="hard">hard</option><option value="soft">soft</option>
+                        <option value="hard">{tr("HARD")}</option><option value="soft">{tr("SOFT")}</option>
                       </select>
                     </td>
                     <td>
@@ -87,17 +89,17 @@ export default function Rubrics() {
                     </td>
                     <td className="text-right"><input type="number" min={0} step={1} className="input w-[76px] text-right num" value={r.weight} onChange={(e) => set(i, "weight", Number(e.target.value))} /></td>
                     <td className="text-right num faint">{total ? fx((Number(r.weight) / total) * 100, 1) : "–"}</td>
-                    <td><button className="btn btn-sm btn-ghost" onClick={() => setRows(rows.filter((_, j) => j !== i))} title="Remove">✕</button></td>
+                    <td><button className="btn btn-sm btn-ghost" onClick={() => setRows(rows.filter((_, j) => j !== i))} title={tr("Remove")}>✕</button></td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
           <div className="flex flex-wrap items-center gap-2 mt-3">
-            <button className="btn btn-sm" onClick={() => setRows([...rows, { dimension: "Custom", description: "", expected: "", type: "soft", verification: "vlm:custom", weight: 10, threshold: 0.6 }])}>＋ Criterion</button>
-            <span className="text-[12.5px] faint">Σ raw weight {fx(total, 0)} → normalised to 100 on save · hard threshold 1.0 · soft threshold 0.6</span>
-            <input className="input w-[260px] ml-auto" placeholder="Change note (why?)" value={note} onChange={(e) => setNote(e.target.value)} />
-            <button className="btn btn-primary" disabled={!dirty || !rows.length} onClick={save}>Save as v{Math.max(...rb.versions) + 1}</button>
+            <button className="btn btn-sm" onClick={() => setRows([...rows, { dimension: "Custom", description: "", expected: "", type: "soft", verification: "vlm:custom", weight: 10, threshold: 0.6 }])}>{tr("＋ Criterion")}</button>
+            <span className="text-[12.5px] faint">{tr("Σ raw weight {w} → normalised to 100 on save · hard threshold 1.0 · soft threshold 0.6", { w: fx(total, 0) })}</span>
+            <input className="input w-[260px] ml-auto" placeholder={tr("Change note (why?)")} value={note} onChange={(e) => setNote(e.target.value)} />
+            <button className="btn btn-primary" disabled={!dirty || !rows.length} onClick={save}>{tr("Save as v{v}", { v: Math.max(...rb.versions) + 1 })}</button>
           </div>
         </Card>
       )}

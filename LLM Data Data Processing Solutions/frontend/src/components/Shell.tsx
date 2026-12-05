@@ -3,6 +3,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import React, { useEffect, useState } from "react";
 import { useApi } from "@/lib/api";
+import { LangProvider, useLang, useT } from "@/lib/i18n";
 
 const NAV: { group: string; items: [string, string, string][] }[] = [
   { group: "Evaluate", items: [["/", "Overview", "M3 3h4v4H3zM9 3h4v4H9zM3 9h4v4H3zM9 9h4v4H9z"], ["/playground/", "Live Playground", "M5 3l8 5-8 5z"]] },
@@ -29,6 +30,12 @@ function NavIcon({ d }: { d: string }) {
 }
 
 export function Shell({ children }: { children: React.ReactNode }) {
+  return <LangProvider><ShellInner>{children}</ShellInner></LangProvider>;
+}
+
+function ShellInner({ children }: { children: React.ReactNode }) {
+  const { lang, setLang } = useLang();
+  const tr = useT();
   const path = usePathname() || "/";
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const meta = useApi("/meta", 15000);
@@ -60,12 +67,12 @@ export function Shell({ children }: { children: React.ReactNode }) {
         <nav className="flex-1 overflow-y-auto scroll-thin px-2.5 py-3 space-y-4">
           {NAV.map((g) => (
             <div key={g.group}>
-              <div className="px-2 mb-1 text-[11px] font-medium uppercase tracking-[.06em] faint">{g.group}</div>
+              <div className="px-2 mb-1 text-[11px] font-medium uppercase tracking-[.06em] faint">{tr(g.group)}</div>
               {g.items.map(([href, label, d]) => (
                 <Link key={href} href={href} className="flex items-center gap-2.5 px-2 h-8 rounded-md text-[13px] transition-colors"
                   style={active(href) ? { background: "var(--accent-soft)", color: "var(--accent)", fontWeight: 600 } : { color: "var(--ink-2)" }}>
                   <NavIcon d={d} />
-                  <span className="flex-1">{label}</span>
+                  <span className="flex-1">{tr(label)}</span>
                   {label === "Video Review" && (reviews.data?.length ?? 0) > 0 && (
                     <span className="text-[11px] num px-1.5 rounded-full" style={{ background: "var(--warn-soft)", color: "var(--warn)" }}>{reviews.data!.length}</span>
                   )}
@@ -77,19 +84,24 @@ export function Shell({ children }: { children: React.ReactNode }) {
         <div className="p-3 border-t hair space-y-2 text-[12px]">
           <div className="flex items-center gap-2" title={m?.video_agent?.url}>
             <span className="dot" style={{ background: agentOk ? "var(--good)" : "var(--ink-3)" }} />
-            <span className="muted">Real agent (万镜)</span>
-            <span className="ml-auto faint">{agentOk ? "online" : "offline"}</span>
+            <span className="muted">{tr("Real agent (万镜)")}</span>
+            <span className="ml-auto faint">{tr(agentOk ? "online" : "offline")}</span>
           </div>
           <div className="flex items-center gap-2">
             <span className="dot" style={{ background: m?.llm_available ? "var(--good)" : "var(--ink-3)" }} />
-            <span className="muted">Qwen LLM / VLM judge</span>
-            <span className="ml-auto faint">{m ? (m.llm_available ? "on" : m.offline ? "offline" : "no key") : "…"}</span>
+            <span className="muted">{tr("Qwen LLM / VLM judge")}</span>
+            <span className="ml-auto faint">{m ? tr(m.llm_available ? "on" : m.offline ? "offline" : "no key") : "…"}</span>
           </div>
           <div className="flex items-center justify-between pt-1">
             <span className="faint mono text-[11px]">{m?.database ?? ""} · {m?.versions?.SCORING_VERSION ?? ""}</span>
-            <button className="btn btn-sm btn-ghost" onClick={() => setTheme(theme === "dark" ? "light" : "dark")} title="Toggle theme" aria-label="Toggle theme">
+            <span className="flex items-center gap-1">
+              <button className="btn btn-sm btn-ghost" onClick={() => setLang(lang === "zh" ? "en" : "zh")} title={tr("Language")} aria-label={tr("Language")}>
+                {lang === "zh" ? "EN" : "中文"}
+              </button>
+            <button className="btn btn-sm btn-ghost" onClick={() => setTheme(theme === "dark" ? "light" : "dark")} title={tr("Toggle theme")} aria-label={tr("Toggle theme")}>
               {theme === "dark" ? "☀" : "☾"}
             </button>
+            </span>
           </div>
         </div>
       </aside>

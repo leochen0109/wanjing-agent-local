@@ -1,5 +1,6 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { currentLang } from "./i18n";
 
 /** Same origin in production (FastAPI serves the static export). In `npm run dev`
  *  set NEXT_PUBLIC_API=http://127.0.0.1:8790 to talk to the backend. */
@@ -103,13 +104,14 @@ export const usd = (v: number | null | undefined) => (v === null || v === undefi
 export const secs = (v: number | null | undefined) => (v === null || v === undefined ? "–" : v >= 60 ? `${Math.floor(v / 60)}m ${Math.round(v % 60)}s` : `${Number(v).toFixed(1)}s`);
 export function ago(ts?: number) {
   if (!ts) return "–";
+  const zh = currentLang() === "zh";
   const d = Date.now() / 1000 - ts;
-  if (d < 60) return "just now";
-  if (d < 3600) return `${Math.floor(d / 60)} min ago`;
-  if (d < 86400) return `${Math.floor(d / 3600)} h ago`;
-  return new Date(ts * 1000).toLocaleDateString();
+  if (d < 60) return zh ? "刚刚" : "just now";
+  if (d < 3600) return zh ? `${Math.floor(d / 60)} 分钟前` : `${Math.floor(d / 60)} min ago`;
+  if (d < 86400) return zh ? `${Math.floor(d / 3600)} 小时前` : `${Math.floor(d / 3600)} h ago`;
+  return new Date(ts * 1000).toLocaleDateString(zh ? "zh-CN" : "en-US");
 }
-export const when = (ts?: number) => (ts ? new Date(ts * 1000).toLocaleString() : "–");
+export const when = (ts?: number) => (ts ? new Date(ts * 1000).toLocaleString(currentLang() === "zh" ? "zh-CN" : "en-US") : "–");
 export const short = (id?: string) => (id ? id.replace(/^[a-z]+_/, "").slice(-8) : "");
 
 export const AGENT_COLOR: Record<string, string> = { V1: "var(--s1)", V2: "var(--s2)", V3: "var(--s3)", REAL: "var(--s7)" };

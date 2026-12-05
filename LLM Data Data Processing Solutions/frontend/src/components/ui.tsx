@@ -2,6 +2,7 @@
 import Link from "next/link";
 import React, { useState } from "react";
 import { agentColor, fileUrl, fx, pct } from "@/lib/api";
+import { useT } from "@/lib/i18n";
 
 // ------------------------------------------------------------------ origin labels (spec §0.4)
 const ORIGIN: Record<string, { label: string; fg: string; bg: string; title: string; stripe?: boolean }> = {
@@ -15,15 +16,17 @@ const ORIGIN: Record<string, { label: string; fg: string; bg: string; title: str
 };
 
 export function Origin({ o }: { o?: string }) {
+  const tr = useT();
   const m = ORIGIN[o || ""] || { label: (o || "?").toUpperCase(), fg: "var(--ink-2)", bg: "var(--panel-2)", title: "" };
   return (
-    <span title={m.title} className={`pill ${m.stripe ? "mock-stripe" : ""}`} style={{ color: m.fg, background: m.bg, borderColor: "color-mix(in oklab, currentColor 22%, transparent)" }}>
+    <span title={tr(m.title)} className={`pill ${m.stripe ? "mock-stripe" : ""}`} style={{ color: m.fg, background: m.bg, borderColor: "color-mix(in oklab, currentColor 22%, transparent)" }}>
       {m.label}
     </span>
   );
 }
 
 export function Agent({ label, keyName }: { label: string; keyName?: string }) {
+  const tr = useT();
   return (
     <span className="inline-flex items-center gap-1.5 font-medium" title={keyName}>
       <span className="dot" style={{ background: agentColor(label) }} />
@@ -41,22 +44,25 @@ const ICON = {
   idle: <circle cx="8" cy="8" r="2.5" fill="currentColor" />,
 };
 export function Icon({ k, size = 14, className = "" }: { k: keyof typeof ICON; size?: number; className?: string }) {
+  const tr = useT();
   return <svg width={size} height={size} viewBox="0 0 16 16" className={`inline-block align-[-2px] shrink-0 ${className}`} aria-hidden>{ICON[k]}</svg>;
 }
 
 export function Verdict({ success, verdict, small }: { success?: boolean | null; verdict?: string; small?: boolean }) {
+  const tr = useT();
   if (success === undefined || success === null) return <span className="pill" style={{ color: "var(--ink-3)", background: "var(--panel-2)" }}>—</span>;
   const nr = verdict === "needs_review";
   const c = success ? { fg: "var(--good)", bg: "var(--good-soft)", t: "PASS", k: "ok" } : nr ? { fg: "var(--warn)", bg: "var(--warn-soft)", t: "REVIEW", k: "warn" } : { fg: "var(--bad)", bg: "var(--bad-soft)", t: "FAIL", k: "bad" };
   return (
     <span className="pill" style={{ color: c.fg, background: c.bg, height: small ? 18 : 20 }}>
       <Icon k={c.k as any} size={11} />
-      {c.t}
+      {tr(c.t)}
     </span>
   );
 }
 
 export function Status({ s }: { s: string }) {
+  const tr = useT();
   const map: Record<string, [string, string, keyof typeof ICON]> = {
     succeeded: ["var(--good)", "var(--good-soft)", "ok"], done: ["var(--good)", "var(--good-soft)", "ok"], passed: ["var(--good)", "var(--good-soft)", "ok"],
     published: ["var(--accent)", "var(--accent-soft)", "ok"], frozen: ["var(--s7)", "color-mix(in oklab, var(--s7) 13%, transparent)", "ok"],
@@ -70,12 +76,13 @@ export function Status({ s }: { s: string }) {
   return (
     <span className="pill" style={{ color: fg, background: bg }}>
       <Icon k={k} size={11} className={k === "run" ? "spin" : ""} />
-      {s}
+      {tr(s)}
     </span>
   );
 }
 
 export function Score({ v, threshold = 0.7, w = 64 }: { v?: number | null; threshold?: number; w?: number }) {
+  const tr = useT();
   if (v === undefined || v === null) return <span className="faint">N/A</span>;
   const ok = v >= threshold;
   return (
@@ -91,6 +98,7 @@ export function Score({ v, threshold = 0.7, w = 64 }: { v?: number | null; thres
 
 // ------------------------------------------------------------------ layout bits
 export function Card({ title, sub, right, children, className = "", pad = true }: { title?: React.ReactNode; sub?: React.ReactNode; right?: React.ReactNode; children?: React.ReactNode; className?: string; pad?: boolean }) {
+  const tr = useT();
   return (
     <section className={`card ${className}`}>
       {(title || right) && (
@@ -108,6 +116,7 @@ export function Card({ title, sub, right, children, className = "", pad = true }
 }
 
 export function PageHead({ title, sub, right }: { title: string; sub?: React.ReactNode; right?: React.ReactNode }) {
+  const tr = useT();
   return (
     <div className="flex items-end justify-between gap-4 mb-5">
       <div className="min-w-0">
@@ -120,6 +129,7 @@ export function PageHead({ title, sub, right }: { title: string; sub?: React.Rea
 }
 
 export function Kpi({ label, value, sub, href, tone }: { label: string; value: React.ReactNode; sub?: React.ReactNode; href?: string; tone?: "good" | "bad" | "warn" }) {
+  const tr = useT();
   const body = (
     <div className="card p-4 h-full transition-colors hover:border-[var(--line-strong)]">
       <div className="text-[12px] muted flex items-center justify-between">
@@ -134,25 +144,29 @@ export function Kpi({ label, value, sub, href, tone }: { label: string; value: R
 }
 
 export function Loading({ label = "Loading" }: { label?: string }) {
-  return <div className="flex items-center gap-2 faint text-[13px] p-6"><Icon k="run" className="spin" />{label}…</div>;
+  const tr = useT();
+  return <div className="flex items-center gap-2 faint text-[13px] p-6"><Icon k="run" className="spin" />{tr(label)}…</div>;
 }
 
 export function ErrorBox({ error }: { error?: Error }) {
+  const tr = useT();
   if (!error) return null;
   return <div className="rounded-lg px-3 py-2 text-[13px] my-2" style={{ background: "var(--bad-soft)", color: "var(--bad)" }}>{error.message}</div>;
 }
 
 export function Empty({ children }: { children: React.ReactNode }) {
+  const tr = useT();
   return <div className="text-center faint text-[13px] py-10">{children}</div>;
 }
 
 export function Tabs<T extends string>({ value, onChange, items }: { value: T; onChange: (v: T) => void; items: [T, React.ReactNode][] }) {
+  const tr = useT();
   return (
     <div className="inline-flex p-0.5 rounded-lg border hair" style={{ background: "var(--panel-2)" }}>
       {items.map(([k, l]) => (
         <button key={k} onClick={() => onChange(k)} className="px-3 h-7 rounded-md text-[12.5px] font-medium transition-colors"
           style={value === k ? { background: "var(--panel)", color: "var(--ink)", boxShadow: "var(--shadow)" } : { color: "var(--ink-2)" }}>
-          {l}
+          {typeof l === "string" ? tr(l) : l}
         </button>
       ))}
     </div>
@@ -160,6 +174,7 @@ export function Tabs<T extends string>({ value, onChange, items }: { value: T; o
 }
 
 export function Field({ label, children, hint }: { label: string; children: React.ReactNode; hint?: string }) {
+  const tr = useT();
   return (
     <label className="block">
       <div className="text-[12px] muted mb-1">{label}</div>
@@ -170,11 +185,12 @@ export function Field({ label, children, hint }: { label: string; children: Reac
 }
 
 export function KV({ rows }: { rows: [React.ReactNode, React.ReactNode][] }) {
+  const tr = useT();
   return (
     <dl className="grid grid-cols-[minmax(90px,max-content)_1fr] gap-x-4 gap-y-1.5 text-[13px]">
       {rows.map(([k, v], i) => (
         <React.Fragment key={i}>
-          <dt className="faint">{k}</dt>
+          <dt className="faint">{typeof k === "string" ? tr(k) : k}</dt>
           <dd className="min-w-0 break-words">{v ?? <span className="faint">–</span>}</dd>
         </React.Fragment>
       ))}
@@ -183,6 +199,7 @@ export function KV({ rows }: { rows: [React.ReactNode, React.ReactNode][] }) {
 }
 
 export function Json({ v, max = 320 }: { v: any; max?: number }) {
+  const tr = useT();
   return (
     <pre className="mono text-[11.5px] leading-[1.55] p-3 rounded-lg overflow-auto scroll-thin" style={{ background: "var(--panel-2)", border: "1px solid var(--line)", maxHeight: max }}>
       {JSON.stringify(v, null, 2)}
@@ -191,7 +208,8 @@ export function Json({ v, max = 320 }: { v: any; max?: number }) {
 }
 
 export function Video({ artifact, className = "" }: { artifact?: { id: string; width?: number; height?: number; origin?: string; label?: string }; className?: string }) {
-  if (!artifact) return <div className={`rounded-lg grid place-items-center faint text-[12px] aspect-video ${className}`} style={{ background: "var(--panel-2)", border: "1px dashed var(--line-strong)" }}>No video artifact</div>;
+  const tr = useT();
+  if (!artifact) return <div className={`rounded-lg grid place-items-center faint text-[12px] aspect-video ${className}`} style={{ background: "var(--panel-2)", border: "1px dashed var(--line-strong)" }}>{tr("No video artifact")}</div>;
   const ar = artifact.width && artifact.height ? `${artifact.width} / ${artifact.height}` : "16 / 9";
   return (
     <div className={`relative rounded-lg overflow-hidden bg-black ${className}`}>
@@ -202,10 +220,12 @@ export function Video({ artifact, className = "" }: { artifact?: { id: string; w
 }
 
 export function Pct({ v }: { v?: number | null }) {
+  const tr = useT();
   return <span className="num">{pct(v)}</span>;
 }
 
 export function Collapse({ title, children, open: o0 = false }: { title: React.ReactNode; children: React.ReactNode; open?: boolean }) {
+  const tr = useT();
   const [o, setO] = useState(o0);
   return (
     <div>
@@ -219,6 +239,7 @@ export function Collapse({ title, children, open: o0 = false }: { title: React.R
 }
 
 export function Toast({ msg, onDone }: { msg?: string; onDone: () => void }) {
+  const tr = useT();
   React.useEffect(() => {
     if (!msg) return;
     const t = setTimeout(onDone, 3200);
