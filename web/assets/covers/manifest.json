@@ -26,8 +26,9 @@
     "checked": true
    },
    "candidate": "short_drama_1796479958865_0.png",
-   "selected_by": "agent-provisional",
-   "selected_at": 1796480971.536746
+   "selected_by": "Leo",
+   "selected_at": 1796480971.536746,
+   "confirmed_at": 1796482884.572182
   },
   "movie": {
    "skill_id": "movie",
@@ -55,8 +56,9 @@
     "checked": true
    },
    "candidate": "movie_1796480061802_0.png",
-   "selected_by": "agent-provisional",
-   "selected_at": 1796480971.880765
+   "selected_by": "Leo",
+   "selected_at": 1796480971.880765,
+   "confirmed_at": 1796482884.572182
   },
   "news": {
    "skill_id": "news",
@@ -84,8 +86,9 @@
     "checked": true
    },
    "candidate": "news_1796480157111_0.png",
-   "selected_by": "agent-provisional",
-   "selected_at": 1796480972.2187898
+   "selected_by": "Leo",
+   "selected_at": 1796480972.2187898,
+   "confirmed_at": 1796482884.572182
   },
   "product": {
    "skill_id": "product",
@@ -113,8 +116,9 @@
     "checked": true
    },
    "candidate": "product_1796480255687_0.png",
-   "selected_by": "agent-provisional",
-   "selected_at": 1796480972.5958927
+   "selected_by": "Leo",
+   "selected_at": 1796480972.5958927,
+   "confirmed_at": 1796482884.572182
   },
   "app_promo": {
    "skill_id": "app_promo",
@@ -142,8 +146,9 @@
     "checked": true
    },
    "candidate": "app_promo_1796480364675_0.png",
-   "selected_by": "agent-provisional",
-   "selected_at": 1796480972.8998947
+   "selected_by": "Leo",
+   "selected_at": 1796480972.8998947,
+   "confirmed_at": 1796482884.572182
   },
   "warm_story": {
    "skill_id": "warm_story",
@@ -171,8 +176,9 @@
     "checked": true
    },
    "candidate": "warm_story_1796480536614_0.png",
-   "selected_by": "agent-provisional",
-   "selected_at": 1796480973.3194149
+   "selected_by": "Leo",
+   "selected_at": 1796480973.3194149,
+   "confirmed_at": 1796482884.572182
   },
   "creative": {
    "skill_id": "creative",
@@ -200,8 +206,9 @@
     "checked": true
    },
    "candidate": "creative_1796480635716_0.png",
-   "selected_by": "agent-provisional",
-   "selected_at": 1796480973.6839087
+   "selected_by": "Leo",
+   "selected_at": 1796480973.6839087,
+   "confirmed_at": 1796482884.572182
   },
   "showcase": {
    "skill_id": "showcase",
@@ -229,8 +236,9 @@
     "checked": true
    },
    "candidate": "showcase_1796480730730_0.png",
-   "selected_by": "agent-provisional",
-   "selected_at": 1796480974.0049298
+   "selected_by": "Leo",
+   "selected_at": 1796480974.0049298,
+   "confirmed_at": 1796482884.572182
   },
   "mv": {
    "skill_id": "mv",
@@ -258,8 +266,9 @@
     "checked": true
    },
    "candidate": "mv_1796480830829_0.png",
-   "selected_by": "agent-provisional",
-   "selected_at": 1796480974.4394083
+   "selected_by": "Leo",
+   "selected_at": 1796480974.4394083,
+   "confirmed_at": 1796482884.572182
   }
  }
 }

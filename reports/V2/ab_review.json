@@ -1,0 +1,136 @@
+{
+ "project": "20261205-v2-lamp",
+ "source_project": "20261205-123321-574f",
+ "exported_at": 1796482667.483224,
+ "summary": {
+  "total": 12,
+  "answered": 12,
+  "v2_better": 3,
+  "same": 8,
+  "v1_better": 1,
+  "complete": true,
+  "target_met": false
+ },
+ "choices": {
+  "S01": {
+   "choice": "same",
+   "winner": "same",
+   "reason": "",
+   "reviewer": "reviewer",
+   "ts": 1796482422.5987012,
+   "v1_video": "videos/S01_1796445529042.mp4",
+   "v2_video": "videos/S01_1796445529042.mp4",
+   "side": "v2_left"
+  },
+  "S02": {
+   "choice": "right",
+   "winner": "v2",
+   "reason": "",
+   "reviewer": "reviewer",
+   "ts": 1796482437.99252,
+   "v1_video": "videos/S02_1796445529046.mp4",
+   "v2_video": "videos/S02_v2c1_1796474731524.mp4",
+   "side": "v1_left"
+  },
+  "S03": {
+   "choice": "same",
+   "winner": "same",
+   "reason": "",
+   "reviewer": "reviewer",
+   "ts": 1796482482.3416438,
+   "v1_video": "videos/S03_1796445529051.mp4",
+   "v2_video": "videos/S03_1796445529051.mp4",
+   "side": "v1_left"
+  },
+  "S04": {
+   "choice": "same",
+   "winner": "same",
+   "reason": "",
+   "reviewer": "reviewer",
+   "ts": 1796482494.8898335,
+   "v1_video": "videos/S04_1796445529057.mp4",
+   "v2_video": "videos/S04_1796445529057.mp4",
+   "side": "v1_left"
+  },
+  "S05": {
+   "choice": "right",
+   "winner": "v1",
+   "reason": "",
+   "reviewer": "reviewer",
+   "ts": 1796482538.737626,
+   "v1_video": "videos/S05_1796445569763.mp4",
+   "v2_video": "videos/S05_1796445569763.mp4",
+   "side": "v2_left"
+  },
+  "S06": {
+   "choice": "same",
+   "winner": "same",
+   "reason": "",
+   "reviewer": "reviewer",
+   "ts": 1796482555.2406485,
+   "v1_video": "videos/S06_1796445587020.mp4",
+   "v2_video": "videos/S06_1796445587020.mp4",
+   "side": "v1_left"
+  },
+  "S07": {
+   "choice": "same",
+   "winner": "same",
+   "reason": "",
+   "reviewer": "reviewer",
+   "ts": 1796482568.2236142,
+   "v1_video": "videos/S07_1796445587228.mp4",
+   "v2_video": "videos/S07_1796445587228.mp4",
+   "side": "v1_left"
+  },
+  "S08": {
+   "choice": "same",
+   "winner": "same",
+   "reason": "",
+   "reviewer": "reviewer",
+   "ts": 1796482586.9395509,
+   "v1_video": "videos/S08_1796445600604.mp4",
+   "v2_video": "videos/S08_v2c1_1796458833424.mp4",
+   "side": "v2_left"
+  },
+  "S09": {
+   "choice": "same",
+   "winner": "same",
+   "reason": "",
+   "reviewer": "reviewer",
+   "ts": 1796482619.3347,
+   "v1_video": "videos/S09_1796445625514.mp4",
+   "v2_video": "videos/S09_1796445625514.mp4",
+   "side": "v1_left"
+  },
+  "S10": {
+   "choice": "same",
+   "winner": "same",
+   "reason": "",
+   "reviewer": "reviewer",
+   "ts": 1796482632.6600964,
+   "v1_video": "videos/S10_1796446241978.mp4",
+   "v2_video": "videos/S10_1796446241978.mp4",
+   "side": "v2_left"
+  },
+  "S11": {
+   "choice": "right",
+   "winner": "v2",
+   "reason": "",
+   "reviewer": "reviewer",
+   "ts": 1796482650.864572,
+   "v1_video": "videos/S11_1796445672698.mp4",
+   "v2_video": "videos/S11_v2c1_1796459339270.mp4",
+   "side": "v1_left"
+  },
+  "S12": {
+   "choice": "right",
+   "winner": "v2",
+   "reason": "",
+   "reviewer": "reviewer",
+   "ts": 1796482667.4396272,
+   "v1_video": "videos/S12_1796445686374.mp4",
+   "v2_video": "videos/S12_v2c1_1796459462190.mp4",
+   "side": "v1_left"
+  }
+ }
+}

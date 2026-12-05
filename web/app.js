@@ -371,7 +371,7 @@ function editing() {
 }
 function renderPanel(force) {
   const p = S.proj;
-  const sig = JSON.stringify([S.tab, p.cost, p.runs, p.ab, p.script, p.anchors, p.shots, p.output, p.settings, p.quick, p.bgm, p.running, S.scriptEdit, p.media_mode]);
+  const sig = JSON.stringify([S.tab, p.cost, p.runs, S.tab === 'ab' ? null : p.ab, p.script, p.anchors, p.shots, p.output, p.settings, p.quick, p.bgm, p.running, S.scriptEdit, p.media_mode]);
   if (!force && sig === S.panelSig) return;
   if (!force && editing()) return;
   S.panelSig = sig;
@@ -635,14 +635,16 @@ async function loadAB() {
   let d;
   try { d = await api('GET', `/api/projects/${S.pid}/ab`); } catch (e) { box.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
   const sm = d.summary;
-  box.innerHTML = `<div class="toolbar"><span class="stat">与来源项目 ${esc(d.source_project)} 逐镜盲选：左右顺序随机，不显示版本。已完成 ${sm.answered}/${sm.total}</span>
+  const drafts = S.abDraft || {};
+  box.innerHTML = `<div class="toolbar" id="abToolbar"><span class="stat">与来源项目 ${esc(d.source_project)} 逐镜盲选：左右顺序随机，不显示版本。已完成 ${sm.answered}/${sm.total}</span>
       ${sm.complete ? `<span class="tag ${sm.target_met ? 'ok' : 'warn'}">V2 更好 ${sm.v2_better} · 差不多 ${sm.same} · V1 更好 ${sm.v1_better}</span>` : ''}</div>
-    ${d.items.map(it => `<div class="abrow"><div class="abh"><b>${it.sid}</b><span class="stat">${esc(it.narration || it.action || '')}</span>${it.choice ? `<span class="tag">已选：${{ left: '左更好', right: '右更好', same: '差不多' }[it.choice]}</span>` : ''}</div>
+    ${d.items.map(it => `<div class="abrow" data-abrow="${it.sid}"><div class="abh"><b>${it.sid}</b><span class="stat">${esc(it.narration || it.action || '')}</span><span class="tag abtag" ${it.choice ? '' : 'hidden'}>${it.choice ? '已选：' + ({ left: '左更好', right: '右更好', same: '差不多' }[it.choice]) : ''}</span></div>
       <div class="abpair"><video src="${esc(it.left)}" controls preload="metadata"></video><video src="${esc(it.right)}" controls preload="metadata"></video></div>
       <div class="ops"><button class="btn sm ${it.choice === 'left' ? 'pri' : ''}" data-x="abPick" data-c="left" data-sid="${it.sid}">左更好</button>
         <button class="btn sm ${it.choice === 'same' ? 'pri' : ''}" data-x="abPick" data-c="same" data-sid="${it.sid}">差不多</button>
         <button class="btn sm ${it.choice === 'right' ? 'pri' : ''}" data-x="abPick" data-c="right" data-sid="${it.sid}">右更好</button>
-        <input data-abr="${it.sid}" placeholder="一句理由（可选）" value="${esc(it.reason || '')}" style="flex:1"></div></div>`).join('')}`;
+        <input data-abr="${it.sid}" placeholder="一句理由（可选）" value="${esc(drafts[it.sid] ?? it.reason ?? '')}" style="flex:1"></div></div>`).join('')}`;
+  $$('[data-abr]', box).forEach(inp => inp.oninput = () => { S.abDraft = { ...(S.abDraft || {}), [inp.dataset.abr]: inp.value }; });
 }
 
 // ---- film
@@ -743,8 +745,19 @@ function bindPanel() {
       if (x === 'useCand') { await api('POST', `/api/projects/${pid}/shots/${t.dataset.sid}/use_candidate`, { attempt: +t.dataset.att, reviewer: S.reviewer || '' }); toast(`${t.dataset.sid} 已切换候选，成片需重新合成`); return poll(); }
       if (x === 'abPick') {
         const sid = t.dataset.sid; const reason = (($(`[data-abr="${sid}"]`) || {}).value || '').trim();
-        const r = await api('POST', `/api/projects/${pid}/ab/${sid}`, { choice: t.dataset.c, reason, reviewer: S.reviewer || '' });
-        S.ab = null; toast(r.summary.complete ? '全部镜头已对比，结果已导出' : `${sid} 已记录`); return renderPanel(true);
+        const r = await api('POST', `/api/projects/${pid}/ab/${sid}`, { choice: t.dataset.c, reason, reviewer: S.reviewer || 'Leo' });
+        const row = $(`[data-abrow="${sid}"]`);
+        if (row) {
+          $$('[data-x="abPick"]', row).forEach(b => b.classList.toggle('pri', b.dataset.c === t.dataset.c));
+          const tag = $('.abtag', row);
+          if (tag) { tag.hidden = false; tag.textContent = '已选：' + ({ left: '左更好', right: '右更好', same: '差不多' }[t.dataset.c]); }
+        }
+        const tb = $('#abToolbar'); const sm = r.summary;
+        if (tb && sm) {
+          tb.innerHTML = `<span class="stat">与来源项目 ${esc(S.proj.source_project || S.proj.v1_source_id || '')} 逐镜盲选：左右顺序随机，不显示版本。已完成 ${sm.answered}/${sm.total}</span>
+            ${sm.complete ? `<span class="tag ${sm.target_met ? 'ok' : 'warn'}">V2 更好 ${sm.v2_better} · 差不多 ${sm.same} · V1 更好 ${sm.v1_better}</span>` : ''}`;
+        }
+        return toast(sm.complete ? '全部镜头已对比，结果已导出' : `${sid} 已记录`);
       }
       if (x === 'hrev') {
         const sid = t.dataset.sid; const v = f => ($(`[data-rf="${f}"][data-sid="${sid}"]`) || {}).value || '';

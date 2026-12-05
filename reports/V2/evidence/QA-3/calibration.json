@@ -1,18 +1,37 @@
 {
-  "labels": 0,
+  "labels": 12,
   "by_check": {
     "l1": {
       "flagged": 0,
       "true_positive": 0,
       "false_positive": 0,
-      "missed": 0,
+      "missed": 1,
       "precision": null,
-      "recall": null,
+      "recall": 0.0,
       "may_autofail": false
     }
   },
-  "state_models": {},
-  "overturned": [],
+  "state_models": {
+    "qwen3-vl-plus": {
+      "n": 9,
+      "agree": 5,
+      "agreement": 0.556
+    },
+    "qwen3.6-plus": {
+      "n": 9,
+      "agree": 7,
+      "agreement": 0.778
+    }
+  },
+  "overturned": [
+    {
+      "pid": "20261205-v2-lamp",
+      "sid": "S05",
+      "attempt": null,
+      "human": "bad",
+      "qa_said": "pass"
+    }
+  ],
   "gate": {
     "min_labels": 20,
     "min_precision": 0.8
