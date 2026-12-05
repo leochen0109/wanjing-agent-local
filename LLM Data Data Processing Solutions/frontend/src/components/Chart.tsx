@@ -1,4 +1,5 @@
 "use client";
+import { agentFamily } from "@/lib/api";
 import { useEffect, useRef, useState } from "react";
 import * as echarts from "echarts/core";
 import { BarChart, HeatmapChart, LineChart, PieChart, ScatterChart, SunburstChart, RadarChart } from "echarts/charts";
@@ -72,7 +73,7 @@ export function Chart({ option, height = 260, onClick }: { option: (t: Theme) =>
 }
 
 export const AGENT_VAR: Record<string, string> = { V1: "s1", V2: "s2", V3: "s3", REAL: "s7" };
-export const agentHex = (t: Theme, label: string) => t[AGENT_VAR[label] || "ink-3"];
+export const agentHex = (t: Theme, label: string) => t[AGENT_VAR[agentFamily(label)] || "ink-3"];
 
 /** Label ink for a sequential-ramp cell: the ramp runs light→dark in light mode and dark→light in dark mode. */
 export function heatInk(t: Theme, v: number) {

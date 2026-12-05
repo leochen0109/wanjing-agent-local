@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import re
+import time
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ..core import config
 from ..core.ids import new_id, sha
-from ..core.versions import PARSER_LLM, PARSER_RULE, TASKGEN_VERSION
+from ..core.versions import PARSER_LLM, PARSER_RULE, TASKGEN_LLM_VERSION, TASKGEN_VERSION
 from ..models import Requirement, Task
-from . import llm
+from . import llm, visibility
+from .dataset import JACCARD, StateError, jaccard
 
 SUBJECTS = {
     "person": ["a person", "person", "someone", "runner", "people", "一个人", "人物", "有人"],
@@ -238,7 +241,8 @@ def scenario(p: dict) -> str:
     return "General creative"
 
 
-def create_requirement(s: Session, text: str, source: str = "expert", use_llm: bool = True, provenance: dict | None = None) -> Requirement:
+def create_requirement(s: Session, text: str, source: str = "expert", use_llm: bool = True, provenance: dict | None = None,
+                       status: str = "published") -> Requirement:
     p = parse(text, use_llm=use_llm)
     origin = {"real": "real", "expert": "expert", "synthetic": "synthetic", "edge_case": "edge_case"}.get(source, "expert")
     r = Requirement(id=new_id("req"), text=text, language="zh" if re.search(r"[一-鿿]", text) else "en",
@@ -248,7 +252,7 @@ def create_requirement(s: Session, text: str, source: str = "expert", use_llm: b
                     parser_version=p["_parser_version"],
                     provenance={**(provenance or {}), **({"llm_filled": p["_llm_filled"]} if p.get("_llm_filled") else {}),
                                 **({"llm_error": p["_llm_error"]} if p.get("_llm_error") else {})},
-                    status="confirmed")
+                    status=status)
     s.add(r)
     s.flush()
     return r
@@ -313,7 +317,8 @@ def _rewrite(prompt: str, parsed: dict, kind: str, value) -> tuple[str, dict]:
     return prompt, p
 
 
-def generate_tasks(s: Session, req: Requirement, variants: bool = True, edge_cases: bool = True) -> list[Task]:
+def generate_tasks(s: Session, req: Requirement, variants: bool = True, edge_cases: bool = True,
+                   status: str | None = None) -> list[Task]:
     """Main task + template variants (synthetic) + edge cases, deduplicated by fingerprint."""
     out = []
     group = sha(req.id)[:16]
@@ -336,5 +341,135 @@ def generate_tasks(s: Session, req: Requirement, variants: bool = True, edge_cas
             t.input_requirements = {**t.input_requirements, "provenance": {"from_requirement": req.id, "method": TASKGEN_VERSION, "variant": label}}
             out.append(t)
             existing.add(fingerprint(prompt))
+    # a requirement that is only confirmed has not been published yet: neither have its tasks
+    for task in out:
+        task.status = status or ("draft" if req.status != "published" else "published")
     s.flush()
     return out
+
+
+# ------------------------------------------------------------------ editing (draft -> confirmed -> published)
+ASPECTS = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
+TEXT_FIELDS = ("operation", "subject", "setting", "time_of_day", "action", "style", "format")
+FLAG_FIELDS = ("subtitles", "narration", "music", "input_image", "reference")
+
+
+def _checked(key: str, value):
+    if value in (None, ""):
+        return None
+    if key in FLAG_FIELDS and isinstance(value, bool):
+        return value
+    if key in TEXT_FIELDS and isinstance(value, str) and len(value) <= 80:
+        return value.strip()
+    if key == "aspect_ratio" and value in ASPECTS:
+        return value
+    if key in ("duration_s", "resolution") and isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        return value
+    raise ValueError(f"not a valid value for {key!r}" if key in (*FLAG_FIELDS, *TEXT_FIELDS, "aspect_ratio", "duration_s", "resolution")
+                     else f"unknown field {key!r}")
+
+
+def edit_requirement(s: Session, req: Requirement, changes: dict) -> Requirement:
+    """A person corrects the text or what the parser read from it. Only while the requirement is a draft."""
+    if req.status != "draft":
+        raise StateError(f"only a draft can be edited (this requirement is {req.status})")
+    parsed, ambiguities, edited = dict(req.parsed), list(req.ambiguities), set((req.provenance or {}).get("edited", []))
+    text = (changes.get("text") or "").strip()
+    if text and text != req.text:
+        fresh = parse(text, use_llm=False)
+        req.text, req.language = text, "zh" if re.search(r"[一-鿿]", text) else "en"
+        parsed, ambiguities = {k: v for k, v in fresh.items() if not k.startswith("_")}, fresh["_ambiguities"]
+        req.parser, req.parser_version = fresh["_parser"], fresh["_parser_version"]
+        edited = {"text"}
+    for key, value in (changes.get("parsed") or {}).items():
+        value = _checked(key, value)
+        if value is None:
+            parsed.pop(key, None)
+        else:
+            parsed[key] = value
+        edited.add(key)
+        if key == "duration_s":
+            ambiguities = [a for a in ambiguities if "时长" not in a]
+        if key == "aspect_ratio":
+            ambiguities = [a for a in ambiguities if "画幅" not in a]
+    if "intent" not in parsed or changes.get("parsed"):
+        parsed["intent"] = describe_intent({k: v for k, v in parsed.items() if k != "intent"})
+    req.parsed = parsed
+    req.intent = (changes.get("intent") or "").strip() or parsed["intent"]
+    req.scenario = (changes.get("scenario") or "").strip() or scenario(parsed)
+    req.ambiguities = ambiguities
+    req.missing_info = [label for key, label in (("duration_s", "duration"), ("aspect_ratio", "aspect_ratio"), ("subject", "subject"))
+                        if parsed.get("operation", "generate") == "generate" and not parsed.get(key)]
+    req.provenance = {**(req.provenance or {}), "edited": sorted(edited)}
+    s.flush()
+    return req
+
+
+def confirm(s: Session, req: Requirement, variants: bool = True, edge_cases: bool = False) -> list[Task]:
+    if req.status != "draft":
+        raise StateError(f"only a draft can be confirmed (this requirement is {req.status})")
+    req.status = "confirmed"
+    req.provenance = {**(req.provenance or {}), "confirmed_at": time.time()}
+    return generate_tasks(s, req, variants, edge_cases)
+
+
+def publish(s: Session, req: Requirement) -> Requirement:
+    if req.status != "confirmed":
+        raise StateError(f"confirm the requirement before publishing it (it is {req.status})")
+    req.status = "published"
+    # model-written tasks are accepted one by one; publishing the requirement does not accept them
+    for task in s.scalars(select(Task).where(Task.requirement_id == req.id, Task.status == "draft", Task.generation_method != "llm")):
+        task.status = "published"
+    s.flush()
+    return req
+
+
+# ------------------------------------------------------------------ similarity (a hint; a person decides)
+def similar_tasks(s: Session, text: str, exclude_requirement_id: str | None = None, limit: int = 5) -> list[dict]:
+    hidden = visibility.hidden_task_ids(s)            # hidden tasks are not even named: a probe text must learn nothing
+    found = []
+    for task in s.scalars(select(Task).where(Task.status != "rejected")):
+        if task.id in hidden or task.requirement_id == exclude_requirement_id:
+            continue
+        sim = jaccard(text, task.prompt)
+        if sim >= JACCARD:
+            found.append({"task_id": task.id, "title": task.title, "similarity": round(sim, 3)})
+    return sorted(found, key=lambda x: -x["similarity"])[:limit]
+
+
+# ------------------------------------------------------------------ model-written candidates (spec v2 U1)
+TASKGEN_SYS = """You write test tasks for a video generation agent. Starting from the user's requirement, write {n} further
+requests that real users might send: change one or two things at a time (subject, setting, action, style, duration,
+aspect ratio, audio, subtitles), in the same language as the requirement. Make at most two of them edge cases
+(contradictory, extreme or underspecified requests). Reply with JSON only:
+{{"tasks":[{{"prompt":"...","edge_case":false}}]}}"""
+
+
+def generate_tasks_llm(s: Session, req: Requirement, n: int = 4) -> tuple[list[Task], str, str]:
+    """(tasks, method used, note). Model-written tasks are drafts until a person accepts each one."""
+    why = "no model key (or offline mode): used the fixed templates instead"
+    if llm.available():
+        try:
+            answer = llm.chat_json(TASKGEN_SYS.format(n=n), req.text)
+            existing = {t.fingerprint for t in s.scalars(select(Task))}
+            out = []
+            for item in (answer.get("tasks") or [])[:n]:
+                prompt = item.get("prompt").strip() if isinstance(item, dict) and isinstance(item.get("prompt"), str) else ""
+                if not prompt or len(prompt) > 2000 or fingerprint(prompt) in existing:
+                    continue
+                parsed = {k: v for k, v in rule_parse(prompt).items() if not k.startswith("_")}
+                edge = item.get("edge_case") is True
+                task = make_task(s, req, prompt, parsed, "edge_case" if edge else "synthetic", "llm", sha(req.id)[:16],
+                                 title=describe_intent(parsed)[:180])
+                task.status = "draft"
+                task.input_requirements = {**task.input_requirements, "provenance": {
+                    "from_requirement": req.id, "method": TASKGEN_LLM_VERSION, "model": config.LLM_MODEL}}
+                existing.add(task.fingerprint)
+                out.append(task)
+            if out:
+                s.flush()
+                return out, "llm", ""
+            why = "the model returned no usable task: used the fixed templates instead"
+        except Exception as e:  # noqa: BLE001
+            why = f"the model call failed ({str(e)[:160]}): used the fixed templates instead"
+    return generate_tasks(s, req, True, True), "template", why

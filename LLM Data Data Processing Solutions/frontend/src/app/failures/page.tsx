@@ -5,7 +5,7 @@ import React, { useState } from "react";
 import { Chart, base, heatInk } from "@/components/Chart";
 import { Agent, Card, Empty, ErrorBox, Loading, Origin, PageHead, Score, Tabs } from "@/components/ui";
 import { ago, pct, setQuery, useApi, useQuery } from "@/lib/api";
-import { useT } from "@/lib/i18n";
+import { maskText, useT } from "@/lib/i18n";
 
 export default function Failures() {
   const tr = useT();
@@ -105,7 +105,7 @@ export default function Failures() {
             <tbody>
               {(d.examples[cur] || []).map((e: any) => (
                 <tr key={e.execution_id} className="click" onClick={() => router.push(`/executions/?id=${e.execution_id}`)}>
-                  <td className="max-w-[420px] truncate">{e.title}</td><td><Agent label={e.agent} /></td><td><Origin o={e.verified ? "human_verified" : e.origin} /></td>
+                  <td className="max-w-[420px] truncate">{maskText(e.title)}</td><td><Agent label={e.agent} /></td><td><Origin o={e.verified ? "human_verified" : e.origin} /></td>
                   <td className="text-[12.5px] muted">{tr(e.category)} · {tr(e.difficulty)}</td><td><Score v={e.score} /></td><td className="faint text-[12px]">{ago(e.created_at)}</td>
                   <td><span className="btn btn-sm">{tr("Trace →")}</span></td>
                 </tr>

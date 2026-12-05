@@ -2,6 +2,7 @@
 import pytest
 from sqlalchemy import select
 
+from backend.core import config
 from backend.core.db import session
 from backend.models import DatasetSample
 from backend.services import dataset as ds, requirement as req
@@ -22,13 +23,19 @@ def test_near_duplicates_share_a_split():
         assert len(splits) == 1 and v.checks["leaking_groups"] == 0
 
 
-def test_publish_freeze_rules():
+def test_publish_freeze_rules(monkeypatch):
+    # v2: freezing also needs a big enough, human-reviewed hidden set (tests/integration/test_dataset_governance.py).
+    # This test is about the state rules only, so it keeps every sample out of the hidden split.
+    monkeypatch.setattr(config, "HIDDEN_MIN", 0)
+    monkeypatch.setattr(config, "HIDDEN_MIN_FRACTION", 0.0)
     with session() as s:
         t = req.generate_tasks(s, req.create_requirement(s, "Make a 5-second 1:1 video of a bird flying over a forest.", "expert", False),
                                variants=True, edge_cases=False)
         d = ds.create_dataset(s, "rules", "")
         v = ds.create_version(s, d, [x.id for x in t], "t")
         assert v.status == "draft"
+        for smp in s.scalars(select(DatasetSample).where(DatasetSample.version_id == v.id)):
+            smp.split = "dev"
         ds.publish(s, v)
         assert v.status == "published"
         with pytest.raises(ValueError):

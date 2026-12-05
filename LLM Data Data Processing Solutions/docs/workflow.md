@@ -26,7 +26,7 @@ confirm, override per criterion or reject the sample; the human verdict becomes 
 ## 4. Datasets and benchmarks (Module 6–7)
 
 Create a dataset version from tasks → automatic split by leakage group → checks (leaks, duplicates, distribution)
-→ publish (immutable) → freeze (approver). A benchmark runs one agent version over the chosen splits, reusing
+→ publish (immutable) → freeze (approver; enough hidden samples, each with a human-reviewed reference run). A benchmark runs one agent version over the chosen splits, reusing
 cached executions, scoring against each sample's pinned rubric, and computes success rate, hard-pass rate, quality,
 latency, cost, retry rate, per-category and per-difficulty success, failure categories, and regression vs a baseline.
 
@@ -40,10 +40,12 @@ verify: the record stores before/after success and quality, improved and regress
 
 | Object | Statuses |
 |---|---|
-| Execution | running → succeeded / failed / timeout |
+| Requirement | draft → confirmed → published (or published at once) |
+| Task | draft → published or rejected |
+| Execution | pending → running → succeeded / failed / timeout / cancelled; needs_review while the judges have no verdict |
 | Annotation verdict | pass / fail / needs_review |
 | ReviewItem | open → done |
 | Rubric | draft → approved |
 | DatasetVersion | draft → published → frozen (unfreeze needs an approver) |
-| BenchmarkRun | pending → running → done / failed |
+| BenchmarkRun | pending → running → done / failed / cancelled |
 | ImprovementRecord | proposed → accepted → implemented → verified, or rejected |

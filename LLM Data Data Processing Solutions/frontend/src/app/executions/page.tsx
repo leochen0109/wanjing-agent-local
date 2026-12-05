@@ -2,9 +2,9 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import React, { useMemo, useState } from "react";
-import { Agent, Card, Empty, ErrorBox, Icon, Json, KV, Loading, Origin, PageHead, Score, Status, Tabs, Verdict, Video } from "@/components/ui";
-import { ago, fileUrl, fx, secs, setQuery, short, usd, useApi, useQuery, when } from "@/lib/api";
-import { useT } from "@/lib/i18n";
+import { Agent, Card, Empty, ErrorBox, Icon, Json, KV, Loading, Origin, PageHead, Score, Status, Tabs, useJudgeLabel, Verdict, Video } from "@/components/ui";
+import { ago, api, fileUrl, fx, secs, setQuery, short, usd, useApi, useQuery, when } from "@/lib/api";
+import { maskText, useT } from "@/lib/i18n";
 
 export default function Executions() {
   const q = useQuery();
@@ -20,6 +20,7 @@ function List({ q }: { q: URLSearchParams }) {
   for (const k of ["agent", "status", "mode", "failure", "task_id"]) if (q.get(k)) params.set(k, q.get(k)!);
   const { data, error } = useApi<any[]>(`/executions?${params}`, 6000);
   const filter = (k: string, v: string) => setQuery({ [k]: v || null }, true);
+  const [importing, setImporting] = useState(false);
   return (
     <div className="fade-in">
       <PageHead title={tr("Executions")} sub={tr("Every agent run with its trajectory, artifacts and final verdict (human review overrides AI).")} />
@@ -31,14 +32,16 @@ function List({ q }: { q: URLSearchParams }) {
           <option value="">{tr("Mock + real")}</option><option value="mock">{tr("Mock only")}</option><option value="real">{tr("Real only")}</option>
         </select>
         <select className="select w-auto" value={q.get("status") || ""} onChange={(e) => filter("status", e.target.value)}>
-          <option value="">{tr("Any status")}</option>{["succeeded", "failed", "running", "timeout"].map((a) => <option key={a} value={a}>{tr(a)}</option>)}
+          <option value="">{tr("Any status")}</option>{["pending", "running", "succeeded", "needs_review", "failed", "timeout", "cancelled"].map((a) => <option key={a} value={a}>{tr(a)}</option>)}
         </select>
         <select className="select w-auto" value={q.get("failure") || ""} onChange={(e) => filter("failure", e.target.value)}>
           <option value="">{tr("Any outcome")}</option>{["Constraint Violation", "Tool Usage", "Planning", "Intent Understanding", "Quality", "Delivery", "Execution", "Unclassified"].map((a) => <option key={a} value={a}>{tr(a)}</option>)}
         </select>
         {q.get("task_id") && <button className="tag" onClick={() => filter("task_id", "")}>{tr("task {id} ✕", { id: short(q.get("task_id")!) })}</button>}
         <span className="ml-auto faint text-[12.5px] self-center">{tr("{n} executions", { n: data?.length ?? 0 })}</span>
+        <button className="btn btn-sm self-center" onClick={() => setImporting(!importing)}>{tr("Import a 万镜 project")}</button>
       </div>
+      {importing && <ImportProject />}
       <ErrorBox error={error} />
       <div className="card overflow-auto scroll-thin max-h-[calc(100vh-190px)]">
         {!data ? <Loading /> : !data.length ? <Empty>{tr("No executions match.")}</Empty> : (
@@ -48,7 +51,7 @@ function List({ q }: { q: URLSearchParams }) {
               {data.map((e) => (
                 <tr key={e.id} className="click" onClick={() => router.push(`/executions/?id=${e.id}`)}>
                   <td className="mono text-[11.5px] faint">{short(e.id)}</td>
-                  <td className="max-w-[320px] truncate" title={e.title}>{e.title}<div className="faint text-[11.5px]">{tr(e.subcategory)}</div></td>
+                  <td className="max-w-[320px] truncate" title={e.title}>{maskText(e.title)}<div className="faint text-[11.5px]">{tr(e.subcategory)}</div></td>
                   <td><Agent label={e.agent} keyName={e.agent_key} /></td>
                   <td><Origin o={e.final?.source === "human_review" ? "human_verified" : e.origin} /></td>
                   <td className="faint text-[12px]">{tr(e.context)}</td>
@@ -68,11 +71,77 @@ function List({ q }: { q: URLSearchParams }) {
   );
 }
 
+function ImportProject() {
+  const tr = useT();
+  const router = useRouter();
+  const [path, setPath] = useState("");
+  const [copy, setCopy] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<Error>();
+  async function run() {
+    setBusy(true); setErr(undefined);
+    try {
+      const r = await api("/executions/import-wanjing", { body: { path: path.trim() || undefined, copy_media: copy } });
+      router.push(`/executions/?id=${r.execution_id}`);
+    } catch (e: any) { setErr(e); } finally { setBusy(false); }
+  }
+  return (
+    <Card className="mb-3" title={tr("Import a finished 万镜 project")} sub={tr("Registers it as a REAL requirement, task and execution. Nothing is generated, so it costs nothing.")}>
+      <div className="flex flex-wrap items-center gap-2">
+        <input className="input flex-1 min-w-[260px]" value={path} onChange={(e) => setPath(e.target.value)} placeholder={tr("project folder (empty: the newest one next to this platform)")} />
+        <label className="flex items-center gap-1.5 text-[12.5px]"><input type="checkbox" checked={copy} onChange={(e) => setCopy(e.target.checked)} />{tr("copy the media")}</label>
+        <button className="btn btn-primary" disabled={busy} onClick={run}>{busy && <Icon k="run" className="spin" />} {tr("Import")}</button>
+      </div>
+      <ErrorBox error={err} />
+    </Card>
+  );
+}
+
+function Actions({ d, onChange }: { d: any; onChange: () => void }) {
+  const tr = useT();
+  const meta = useApi<any>("/meta");
+  const [busy, setBusy] = useState("");
+  const [note, setNote] = useState<React.ReactNode>();
+  const [err, setErr] = useState<Error>();
+  const live = d.status === "pending" || d.status === "running";
+  const n = meta.data?.limits?.repeat_n ?? 5;
+  async function act(name: string, fn: () => Promise<React.ReactNode>) {
+    setBusy(name); setErr(undefined); setNote(undefined);
+    try { setNote(await fn()); onChange(); } catch (e: any) { setErr(e); } finally { setBusy(""); }
+  }
+  const cancel = () => act("cancel", async () => {
+    const r = await api(`/executions/${d.id}/cancel`, { body: {} });
+    return tr(r.status === "cancelled" ? "Cancelled." : "Cancel requested: the run stops at its next step.");
+  });
+  const reeval = () => {
+    if (d.mode === "real" && !confirm(tr("Evaluate again? With a model key this may call the paid VLM judge."))) return;
+    act("eval", async () => { await api(`/executions/${d.id}/evaluate`, { body: {} }); return tr("Evaluated. A result for the same rubric and judges is reused, not repeated."); });
+  };
+  const rescore = () => {
+    if (!confirm(tr("Score the same video {n} times? This calls the paid VLM judge {n} times.", { n }))) return;
+    act("rescore", async () => {
+      const r = await api(`/executions/${d.id}/rescore`, { body: { n, confirm_paid: true } });
+      return tr("{k}/{n} scored · verdict agreement {a} · score {m} ± {s}", { k: r.scored, n: r.n, a: r.agreement === null ? "–" : `${Math.round(r.agreement * 100)}%`, m: fx(r.score_mean), s: fx(r.score_std, 3) })
+        + (r.unstable ? " · " + tr("unstable: sent to review") : "");
+    });
+  };
+  return (
+    <div className="flex flex-wrap items-center gap-2 mb-3" data-testid="execution-actions">
+      {live && <button className="btn" disabled={!!busy} onClick={cancel} style={{ color: "var(--bad)" }}>{tr("Cancel run")}</button>}
+      {!live && <button className="btn btn-sm" disabled={!!busy} onClick={reeval}>{tr("Evaluate again")}</button>}
+      {!live && d.mode === "real" && <button className="btn btn-sm" disabled={!!busy || !meta.data?.llm_available} title={meta.data?.llm_available ? "" : tr("The VLM judge is not available (no key or offline mode).")} onClick={rescore}>{tr("Repeat scoring ×{n}", { n })}</button>}
+      {busy && <Icon k="run" className="spin" />}
+      {note && <span className="text-[12.5px] muted">{note}</span>}
+      <ErrorBox error={err} />
+    </div>
+  );
+}
+
 type Step = { key: string; kind: "event" | "tool"; title: string; stage: string; status: string; t?: number; data: any };
 
 function Trace({ id }: { id: string }) {
   const tr = useT();
-  const { data: d, error } = useApi<any>(`/executions/${id}`, (x) => (x && x.status === "running" ? 1500 : false));
+  const { data: d, error, reload } = useApi<any>(`/executions/${id}`, (x) => (x && (x.status === "running" || x.status === "pending") ? 1500 : false));
   const [sel, setSel] = useState<string>();
   const [tab, setTab] = useState<"step" | "input" | "eval" | "raw">("step");
 
@@ -101,13 +170,15 @@ function Trace({ id }: { id: string }) {
       <div className="flex items-center gap-2 mb-1 text-[12.5px]">
         <Link href="/executions/" className="muted hover:underline">{tr("Executions")}</Link><span className="faint">/</span><span className="mono faint">{d.id}</span>
       </div>
-      <PageHead title={d.task?.title || tr("Execution")} sub={<span className="flex flex-wrap items-center gap-2">
+      <PageHead title={maskText(d.task?.title) || tr("Execution")} sub={<span className="flex flex-wrap items-center gap-2">
         <Agent label={d.agent.label} keyName={d.agent.key} /><span className="mono faint text-[12px]">{d.agent.key}</span><Origin o={d.origin} />
         {d.hidden && <span className="tag">{tr("🔒 hidden test sample")}</span>}<Status s={d.status} /><span className="faint">· {tr(d.context)} · {when(d.created_at)}</span>
       </span>} right={<>
         {d.task && !d.hidden && <Link className="btn" href={`/tasks/?id=${d.task.id}`}>{tr("Task")}</Link>}
-        <Link className="btn" href={`/reviews/?id=${d.id}`}>{tr("Review")}</Link>
+        <Link className="btn" href={`/reviews/?id=${d.id}`}>{tr(d.hidden ? "Hidden review" : "Review")}</Link>
       </>} />
+      <Actions d={d} onChange={reload} />
+      {d.hidden && <div className="card p-3 mb-3 text-[12.5px]" style={{ background: "var(--warn-soft)", color: "var(--warn)" }}>{tr("Scores and the shape of the run are visible; prompt, tool contents and files are shown only in hidden review.")}</div>}
 
       <div className="grid grid-cols-1 lg:grid-cols-[250px_1fr] xl:grid-cols-[250px_minmax(0,1fr)_380px] gap-3 items-start">
         {/* left: timeline */}
@@ -145,9 +216,10 @@ function Trace({ id }: { id: string }) {
             {tab === "step" && cur && <StepDetail s={cur} d={d} />}
             {tab === "input" && (
               <div className="space-y-3">
-                <div className="text-[13.5px] rounded-lg p-3" style={{ background: "var(--panel-2)", border: "1px solid var(--line)" }}>{d.input?.prompt}</div>
+                <div className="text-[13.5px] rounded-lg p-3" style={{ background: "var(--panel-2)", border: "1px solid var(--line)" }}>{maskText(d.input?.prompt)}</div>
                 <KV rows={[["Category", d.input?.category], ["Difficulty", d.input?.difficulty], ["Constraints", <code key="c" className="text-[12px]">{JSON.stringify(d.input?.constraints)}</code>],
                   ["Deliverables", <code key="d" className="text-[12px]">{JSON.stringify(d.input?.deliverables)}</code>], ["Config hash", <span key="h" className="mono">{d.config_hash}</span>], ["Cache key", <span key="k" className="mono">{d.cache_key}</span>]]} />
+                {d.config && Object.keys(d.config).length > 0 && <div><div className="text-[12px] faint mb-1">{tr("What the agent reported it ran with")}</div><Json v={d.config} max={220} /></div>}
               </div>
             )}
             {tab === "eval" && <EvalDetail d={d} />}
@@ -159,7 +231,7 @@ function Trace({ id }: { id: string }) {
         {/* right: output */}
         <div className="space-y-3 lg:col-span-2 xl:col-span-1">
           <Card title={tr("Output")}>
-            <Video artifact={video} />
+            {d.hidden ? <div className="rounded-lg aspect-video grid place-items-center faint text-[12px]" style={{ border: "1px dashed var(--line-strong)" }}>{tr("🔒 hidden")}</div> : <Video artifact={video} />}
             <div className="flex items-center gap-2 mt-3">
               <Verdict success={fin?.success} verdict={fin?.verdict} />
               <Score v={fin?.weighted_score} w={90} />
@@ -170,7 +242,8 @@ function Trace({ id }: { id: string }) {
           </Card>
           <Card title={tr("Artifacts")} sub={tr("Stored with sha256; click to open")} pad={false}>
             <ul className="py-1">
-              {d.artifacts.map((a: any) => (
+              {d.hidden && d.artifacts.length > 0 && <li className="faint text-[12.5px] px-4 py-3">{tr("{n} file(s), opened only through hidden review.", { n: d.artifacts.length })}</li>}
+              {!d.hidden && d.artifacts.map((a: any) => (
                 <li key={a.id}>
                   <a href={fileUrl(a.id)} target="_blank" rel="noreferrer" className="flex items-center gap-2 px-4 py-2 hover:bg-[var(--panel-2)] text-[12.5px]">
                     <span className="tag mono">{a.kind}</span>
@@ -192,13 +265,20 @@ function StepDetail({ s, d }: { s: Step; d: any }) {
   const tr = useT();
   if (s.kind === "tool") {
     const c = s.data;
-    const outArt = c.name === "generate_video" || c.name === "export_file" || c.name === "post_process" ? d.artifacts.find((a: any) => a.kind === "video") : null;
+    const linked = d.hidden ? [] : (c.artifact_ids || []).map((x: string) => d.artifacts.find((a: any) => a.id === x)).filter(Boolean);
     return (
       <div className="space-y-3">
         <KV rows={[["Status", <Status key="s" s={c.status} />], ["Latency", secs(c.latency_s)], ["Sequence", `#${c.seq}`]]} />
         <div><div className="text-[12px] faint mb-1">{tr("Arguments")}</div><Json v={c.args} max={220} /></div>
         <div><div className="text-[12px] faint mb-1">{tr("Result")}</div><Json v={c.result} max={260} /></div>
-        {outArt && <a className="btn btn-sm" href={fileUrl(outArt.id)} target="_blank" rel="noreferrer">{tr("Open output file ↗")}</a>}
+        {linked.length > 0 && (
+          <div data-testid="step-artifacts">
+            <div className="text-[12px] faint mb-1">{tr("Files from this step")}</div>
+            <div className="flex flex-wrap gap-1.5">
+              {linked.map((a: any) => <a key={a.id} className="btn btn-sm" href={fileUrl(a.id)} target="_blank" rel="noreferrer">{tr(a.label)} ↗</a>)}
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -213,6 +293,7 @@ function StepDetail({ s, d }: { s: Step; d: any }) {
 
 function EvalDetail({ d }: { d: any }) {
   const tr = useT();
+  const judge = useJudgeLabel();
   if (!d.annotations.length) return <Empty>{tr("Not evaluated yet.")}</Empty>;
   return (
     <div className="space-y-5">
@@ -228,7 +309,7 @@ function EvalDetail({ d }: { d: any }) {
         <div key={a.id}>
           <div className="flex flex-wrap items-center gap-2 mb-2 text-[12.5px]">
             <Verdict success={a.success} verdict={a.verdict} /><Score v={a.weighted_score} />
-            <span className="tag mono">{a.judge}</span><span className="tag mono">{a.scoring_version}</span><span className="tag mono">rubric {short(a.rubric_id)}</span>
+            <span className="tag mono">{a.judge}</span><span className="tag mono">{judge(a.judge_version)}</span><span className="tag mono">{a.scoring_version}</span><span className="tag mono">rubric {short(a.rubric_id)}</span>
             <span className="faint ml-auto">{tr("confidence {c} · {w}", { c: fx(a.confidence), w: when(a.created_at) })}</span>
           </div>
           <table className="tbl">

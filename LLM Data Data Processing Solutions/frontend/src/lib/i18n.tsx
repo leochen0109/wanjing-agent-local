@@ -57,6 +57,9 @@ export function translate(lang: Lang, s: string, vars?: Record<string, string | 
   return out;
 }
 
+/** Titles and prompts are shown as written, except the server's fixed placeholder for hidden-test content. */
+export const maskText = <T,>(s: T): T | string => ((s as unknown) === "🔒 hidden test sample" ? translate(CURRENT, s as unknown as string) : s);
+
 export function useT() {
   const { lang } = useContext(Ctx);
   return useCallback((s: string, vars?: Record<string, string | number>) => translate(lang, s, vars), [lang]);

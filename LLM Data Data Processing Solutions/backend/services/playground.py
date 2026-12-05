@@ -13,7 +13,7 @@ from ..core.db import session
 from ..core.ids import new_id, sha
 from ..models import (AgentVersion, Annotation, Dataset, DatasetSample, DatasetVersion, Execution, PipelineRun,
                       ReviewItem, Subtask, Task, TaxonomyNode)
-from . import annotation, dataset as dssvc, execution, requirement as reqsvc, rubric as rubsvc, taxonomy
+from . import annotation, dataset as dssvc, execution, requirement as reqsvc, rubric as rubsvc, taxonomy, visibility
 
 # live per-agent progress of running playground runs (kept in memory, merged into GET responses)
 LIVE: dict[str, dict] = {}
@@ -71,8 +71,9 @@ def _work(run_id: str, use_llm: bool):
             node, scores = taxonomy.classify(s, req.text, req.parsed)
             parent = s.get(TaxonomyNode, node.parent_id)
             fp = reqsvc.fingerprint(req.text)
-            task = s.scalar(select(Task).where(Task.fingerprint == fp).order_by(Task.created_at.desc()).limit(1))
-            hidden_ids = {x.task_id for x in s.scalars(select(DatasetSample).where(DatasetSample.split == "hidden"))}
+            task = s.scalar(select(Task).where(Task.fingerprint == fp, Task.status == "published")
+                            .order_by(Task.created_at.desc()).limit(1))
+            hidden_ids = visibility.hidden_task_ids(s)
             if task and task.id in hidden_ids:
                 task = None   # never expose a hidden-test task in the playground (spec §5.9.3)
             if not task:
@@ -82,7 +83,7 @@ def _work(run_id: str, use_llm: bool):
                    "capabilities": node.capabilities, "difficulty": task.difficulty, "taxonomy_version": node.taxonomy_version,
                    "task_id": task.id, "reused_existing_task": task.requirement_id != req.id}
             subs = [x.to_dict() for x in s.scalars(select(Subtask).where(Subtask.task_id == task.id).order_by(Subtask.order))]
-            rb = rubsvc.latest(s, task.id)
+            rb = rubsvc.latest_approved(s, task.id)
             s.get(PipelineRun, run_id).rubric_id = rb.id
             rbd = rubsvc.as_dict(s, rb)
             task_id = task.id
@@ -111,7 +112,12 @@ def _work(run_id: str, use_llm: bool):
                 task = s.get(Task, task_id)
                 if av.kind == "mock":
                     _pause(0.9)
-                exe = execution.execute(s, task, av, context="playground", on_event=on_event)
+                def on_created(eid, _k=k):
+                    live[_k]["execution_id"] = eid          # so the run can be cancelled while it is going
+                    LIVE[run_id] = {"agents": {a: dict(v) for a, v in live.items()}}
+                    _stage(run_id, 4, "running", {"agents": live})
+
+                exe = execution.execute(s, task, av, context="playground", on_event=on_event, on_created=on_created)
                 ex_ids.append(exe.id)
                 live[k] = {"status": exe.status, "execution_id": exe.id, "latency_s": exe.latency_s, "mode": exe.mode,
                            "events": live[k]["events"]}
@@ -135,6 +141,8 @@ def _work(run_id: str, use_llm: bool):
         with session() as s:
             for eid in ex_ids:
                 exe = s.get(Execution, eid)
+                if not annotation.should_evaluate(exe):
+                    continue
                 ann = annotation.evaluate(s, exe)
                 av = s.get(AgentVersion, exe.agent_version_id)
                 evals[av.key] = ann.to_dict()
@@ -195,7 +203,8 @@ def add_to_dataset(s: Session, run_id: str, dataset_name: str = "Playground addi
     ref = max(best, key=lambda a: (a["success"], a["score"]))["execution_id"] if best else None
     smp = s.scalar(select(DatasetSample).where(DatasetSample.version_id == v.id, DatasetSample.task_id == run.task_id))
     smp.reference_execution_id = ref
-    if smp.split == "hidden" and ref:
-        s.add(ReviewItem(id=new_id("rev"), execution_id=ref, annotation_id="", reasons=["hidden_set_gate"], priority=1))
     s.flush()
+    dssvc.refresh_sample_types(s, v)
+    if smp.split == "hidden" and ref:
+        dssvc.prepare_hidden_review(s, v)          # queues the reference for a human, without duplicates
     return {"dataset_version_id": v.id, "version": v.version, "split": smp.split, "dataset_id": ds.id}

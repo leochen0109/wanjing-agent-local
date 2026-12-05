@@ -2,8 +2,11 @@
 {code, score (0..1 or None for N/A), passed, evidence, confidence, judge, judge_version}."""
 from __future__ import annotations
 
-from ..core import media
-from ..core.versions import JUDGE_HEURISTIC, JUDGE_RULE, JUDGE_VLM
+import json
+
+from ..core import config, media
+from ..core.ids import sha
+from ..core.versions import JUDGE_HEURISTIC, JUDGE_RULE
 from ..services import llm
 
 AR = {"16:9": 16 / 9, "9:16": 9 / 16, "1:1": 1.0, "4:3": 4 / 3, "3:4": 3 / 4, "21:9": 21 / 9}
@@ -78,7 +81,9 @@ def heuristic_judge(criteria: list, manifest: dict | None, status: str) -> list[
     return out
 
 
-# ------------------------------------------------------------------ VLM judge (qwen3-vl-plus)
+# ------------------------------------------------------------------ VLM judge
+# Everything that can change a VLM score is part of its version (spec v2 §4.1).
+SAMPLING = {"strategy": "even", "seconds_per_frame": 6, "min_frames": 3, "max_frames": 10, "width": 480}
 VLM_PROMPT = """You are a strict video QA judge. The images are {n} frames sampled evenly across one video, in order.
 The video may contain several shots; judge each criterion against the video as a whole (it is met if the shots,
 taken together, satisfy it), not against a single frame.
@@ -87,30 +92,51 @@ Criteria (JSON): {crit}
 Return JSON only: {{"results":[{{"code":"C1","score":1,"evidence":"...","confidence":0.9}}]}}"""
 
 
+# The rule judge decides whether the file decodes; the VLM judge looks at whether the picture is actually usable,
+# so the two can disagree and send the run to a human (spec v2 U5).
+PICTURE_CHECK = ("The frames show normal, intelligible video: not blank, not random noise, not visibly broken or "
+                 "corrupted. Judge only this, not whether the content matches the request.")
+
+
+def vlm_version() -> str:
+    return f"vlm:{config.VLM_MODEL}:p{sha(VLM_PROMPT + PICTURE_CHECK)[:8]}:f{sha(json.dumps(SAMPLING, sort_keys=True))[:6]}"
+
+
+def judge_version(mode: str, use_vlm_on_mock: bool = False) -> str:
+    """Version of the whole judge bundle used for one execution mode ("mock" / "real")."""
+    parts = [JUDGE_RULE]
+    if mode == "mock":
+        parts.append(JUDGE_HEURISTIC)
+    if mode != "mock" or use_vlm_on_mock:
+        parts.append(vlm_version())
+    return "+".join(parts)
+
+
 def vlm_judge(criteria: list, video_path: str | None, status: str) -> list[dict]:
-    soft = [c for c in criteria if c["type"] == "soft"]
-    if not soft:
+    ver = vlm_version()
+    asked = [c for c in criteria if c["type"] == "soft" or c["verification"] == "rule:playable"]
+    if not asked:
         return []
     if status != "succeeded" or not video_path:
-        return [_r(c["code"], 0.0, "no deliverable", 1.0, "vlm", JUDGE_VLM) for c in soft]
+        return [_r(c["code"], 0.0, "no deliverable", 1.0, "vlm", ver) for c in asked]
     if not llm.available():
-        return [_r(c["code"], None, "VLM judge unavailable (no DashScope key / offline)", 0.0, "vlm", JUDGE_VLM) for c in soft]
+        return [_r(c["code"], None, "VLM judge unavailable (no DashScope key / offline)", 0.0, "vlm", ver) for c in asked]
     try:
         d = media.probe(video_path).get("duration_s") or 6.0
-        n = max(3, min(10, round(d / 6)))      # ~1 frame per 6 s, 3..10 frames
-        imgs = media.frames(video_path, tuple((i + 0.5) / n for i in range(n)), width=480)
-        crit = [{"code": c["code"], "dimension": c["dimension"], "expected": c["description"]} for c in soft]
-        import json as _j
-        res = llm.vision_json(VLM_PROMPT.format(n=len(imgs), crit=_j.dumps(crit, ensure_ascii=False)), imgs)
+        n = max(SAMPLING["min_frames"], min(SAMPLING["max_frames"], round(d / SAMPLING["seconds_per_frame"])))
+        imgs = media.frames(video_path, tuple((i + 0.5) / n for i in range(n)), width=SAMPLING["width"])
+        crit = [{"code": c["code"], "dimension": c["dimension"], "expected": c["description"]} if c["type"] == "soft"
+                else {"code": c["code"], "dimension": "Picture integrity", "expected": PICTURE_CHECK} for c in asked]
+        res = llm.vision_json(VLM_PROMPT.format(n=len(imgs), crit=json.dumps(crit, ensure_ascii=False)), imgs)
         by = {r.get("code"): r for r in res.get("results", [])}
         out = []
-        for c in soft:
+        for c in asked:
             r = by.get(c["code"])
             if not r:
-                out.append(_r(c["code"], None, "judge returned no result", 0.0, "vlm", JUDGE_VLM))
+                out.append(_r(c["code"], None, "judge returned no result", 0.0, "vlm", ver))
             else:
                 sc = max(0.0, min(1.0, float(r.get("score", 0))))
-                out.append(_r(c["code"], round(sc * 4) / 4, str(r.get("evidence", ""))[:400], float(r.get("confidence", 0.7)), "vlm", JUDGE_VLM))
+                out.append(_r(c["code"], round(sc * 4) / 4, str(r.get("evidence", ""))[:400], float(r.get("confidence", 0.7)), "vlm", ver))
         return out
     except Exception as e:  # noqa: BLE001
-        return [_r(c["code"], None, f"VLM judge error: {str(e)[:200]}", 0.0, "vlm", JUDGE_VLM) for c in soft]
+        return [_r(c["code"], None, f"VLM judge error: {str(e)[:200]}", 0.0, "vlm", ver) for c in asked]

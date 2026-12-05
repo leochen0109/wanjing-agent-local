@@ -105,7 +105,7 @@ def seed(force: bool = False, benchmarks: bool = True) -> dict:
         ds = dssvc.create_dataset(s, "Video Agent Core", "Fixed regression set for the video agent: generation, editing, understanding and delivery tasks.")
         v = dssvc.create_version(s, ds, task_ids, "v1: seed requirements + template variants + edge cases" + (" + real import" if real_ids else ""))
         dssvc.publish(s, v)
-        dssvc.freeze(s, v, "seed-approver")
+        # not frozen: freezing needs hidden samples that a human has reviewed (v2 F1), and seeding has no human
         vid = v.id
         log(f"dataset v1: {v.sample_count} samples, checks={v.checks.get('ok')}")
 

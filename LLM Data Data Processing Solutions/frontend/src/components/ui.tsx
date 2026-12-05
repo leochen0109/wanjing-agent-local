@@ -71,6 +71,8 @@ export function Status({ s }: { s: string }) {
     running: ["var(--accent)", "var(--accent-soft)", "run"], pending: ["var(--ink-3)", "var(--panel-2)", "idle"], draft: ["var(--warn)", "var(--warn-soft)", "idle"],
     proposed: ["var(--warn)", "var(--warn-soft)", "idle"], open: ["var(--warn)", "var(--warn-soft)", "warn"], timeout: ["var(--bad)", "var(--bad-soft)", "bad"],
     closed: ["var(--ink-2)", "var(--panel-2)", "ok"],
+    cancelled: ["var(--ink-2)", "var(--panel-2)", "bad"], needs_review: ["var(--warn)", "var(--warn-soft)", "warn"],
+    confirmed: ["var(--s3)", "color-mix(in oklab, var(--s3) 14%, transparent)", "ok"],
   };
   const [fg, bg, k] = map[s] || ["var(--ink-2)", "var(--panel-2)", "idle"];
   return (
@@ -207,13 +209,19 @@ export function Json({ v, max = 320 }: { v: any; max?: number }) {
   );
 }
 
-export function Video({ artifact, className = "" }: { artifact?: { id: string; width?: number; height?: number; origin?: string; label?: string }; className?: string }) {
+/** Judge versions recorded before they described themselves: say so instead of implying they are comparable. */
+export function useJudgeLabel() {
+  const tr = useT();
+  return (v?: string) => (!v ? "–" : v === "judges-v1" ? tr("judges-v1 (frame sampling not recorded)") : v);
+}
+
+export function Video({ artifact, className = "" }: { artifact?: { id: string; width?: number; height?: number; origin?: string; label?: string; access_token?: string }; className?: string }) {
   const tr = useT();
   if (!artifact) return <div className={`rounded-lg grid place-items-center faint text-[12px] aspect-video ${className}`} style={{ background: "var(--panel-2)", border: "1px dashed var(--line-strong)" }}>{tr("No video artifact")}</div>;
   const ar = artifact.width && artifact.height ? `${artifact.width} / ${artifact.height}` : "16 / 9";
   return (
     <div className={`relative rounded-lg overflow-hidden bg-black ${className}`}>
-      <video src={fileUrl(artifact.id)} controls playsInline preload="metadata" className="w-full max-h-[340px] mx-auto block" style={{ aspectRatio: ar }} />
+      <video src={fileUrl(artifact.id, artifact.access_token)} controls playsInline preload="metadata" className="w-full max-h-[340px] mx-auto block" style={{ aspectRatio: ar }} />
       <div className="absolute top-2 left-2"><Origin o={artifact.origin} /></div>
     </div>
   );

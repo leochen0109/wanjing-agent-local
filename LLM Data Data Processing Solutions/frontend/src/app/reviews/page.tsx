@@ -1,13 +1,14 @@
 "use client";
 import Link from "next/link";
 import React, { useEffect, useMemo, useState } from "react";
-import { Agent, Card, Empty, ErrorBox, Field, Icon, Loading, Origin, PageHead, Score, Tabs, Toast, Verdict, Video } from "@/components/ui";
-import { api, ago, fx, setQuery, useApi, useQuery } from "@/lib/api";
-import { useT } from "@/lib/i18n";
+import { Agent, Card, Empty, ErrorBox, Field, Icon, Loading, Origin, PageHead, Score, Tabs, Toast, useJudgeLabel, Verdict, Video } from "@/components/ui";
+import { api, ago, fx, pct, setQuery, useApi, useQuery } from "@/lib/api";
+import { maskText, useT } from "@/lib/i18n";
 
 const REASON: Record<string, string> = {
   low_confidence: "Judge confidence < 0.7", judge_conflict: "Judges disagree by ≥ 0.5", hidden_set_gate: "Entering the hidden test set",
   unknown_failure: "Failure could not be classified", insufficient_evidence: "> 30% of weight is N/A", spot_check: "10% random spot check",
+  unstable_verdict: "Repeated scoring disagreed on the verdict",
 };
 const FAILS = ["", "Intent Understanding", "Planning", "Tool Usage", "Execution", "Quality", "Constraint Violation", "Delivery"];
 
@@ -35,21 +36,25 @@ export default function Reviews() {
                     <Agent label={r.agent} /><Origin o={r.mode === "real" ? "real" : "mock"} />
                     <span className="ml-auto"><Verdict success={r.final?.success} verdict={r.final?.verdict} small /></span>
                   </div>
-                  <div className="text-[13px] truncate mt-1">{r.title}</div>
+                  <div className="text-[13px] truncate mt-1">{maskText(r.title)}</div>
                   <div className="flex flex-wrap gap-1 mt-1">{r.reasons.map((x: string) => <span key={x} className="tag" style={{ color: "var(--warn)" }}>{tr(x)}</span>)}</div>
                 </button>
               ))}
           </div>
         </Card>
-        {id ? <ReviewPane id={id} onDone={() => queue.reload()} /> : <Card><Empty>{tr("Select an item.")}</Empty></Card>}
+        {id ? <ReviewPane key={id} id={id} onDone={() => queue.reload()} /> : <Card><Empty>{tr("Select an item.")}</Empty></Card>}
       </div>
+      <Agreement />
     </div>
   );
 }
 
 function ReviewPane({ id, onDone }: { id: string; onDone: () => void }) {
   const tr = useT();
-  const { data: d, error, reload } = useApi<any>(`/executions/${id}`);
+  const { data: plain, error, reload: reloadPlain } = useApi<any>(`/executions/${id}`);
+  const [opened, setOpened] = useState<any>();          // the unmasked copy, only after a recorded hidden-review open
+  const [openError, setOpenError] = useState<Error>();
+  const d = opened || plain;
   const [scores, setScores] = useState<Record<string, number | null>>({});
   const [notes, setNotes] = useState("");
   const [cat, setCat] = useState<string | null>(null);
@@ -58,7 +63,14 @@ function ReviewPane({ id, onDone }: { id: string; onDone: () => void }) {
   const [toast, setToast] = useState<string>();
   const ann = d?.annotations?.[d.annotations.length - 1];
 
-  useEffect(() => { setScores({}); setNotes(""); setCat(null); }, [id]);
+  async function openHidden() {
+    setOpenError(undefined);
+    try {
+      try { localStorage.setItem("ldps-reviewer", who); } catch {}
+      setOpened(await api(`/hidden-review/${id}?reviewer=${encodeURIComponent(who.trim())}`));
+    } catch (e: any) { setOpenError(e); }
+  }
+  const reload = () => (opened ? openHidden() : reloadPlain());
   useEffect(() => { try { setWho(localStorage.getItem("ldps-reviewer") || "reviewer"); } catch {} }, []);
 
   const preview = useMemo(() => {
@@ -76,6 +88,15 @@ function ReviewPane({ id, onDone }: { id: string; onDone: () => void }) {
 
   if (error) return <ErrorBox error={error} />;
   if (!d) return <Card><Loading /></Card>;
+  if (d.hidden && !opened) return (
+    <Card title={tr("🔒 hidden test sample")} sub={tr("Its content is masked everywhere else. Opening it here is recorded with your name.")}>
+      <div className="flex flex-wrap items-end gap-2">
+        <Field label={tr("Reviewer")}><input className="input w-[220px]" value={who} onChange={(e) => setWho(e.target.value)} /></Field>
+        <button className="btn btn-primary" disabled={!who.trim()} onClick={openHidden}>{tr("Open for review")}</button>
+      </div>
+      <ErrorBox error={openError} />
+    </Card>
+  );
   const video = d.artifacts.find((a: any) => a.kind === "video");
   const reasons: string[] = ann?.review_reasons || [];
   const changed = Object.keys(scores).length > 0;
@@ -84,6 +105,7 @@ function ReviewPane({ id, onDone }: { id: string; onDone: () => void }) {
     setBusy(true);
     try {
       localStorage.setItem("ldps-reviewer", who);
+      if (opened && who.trim() !== opened.opened_by) { setToast(tr("Review under the name you opened the sample with: {n}", { n: opened.opened_by })); return; }
       const overrides = decision === "override" ? Object.entries(scores).map(([code, score]) => ({ code, score, reason: notes })) : [];
       await api(`/reviews/${id}`, { body: { reviewer: who, decision, overrides, notes, failure_category: cat } });
       setToast(tr(decision === "confirm" ? "AI verdict confirmed." : decision === "override" ? "Override saved; the human verdict is now final." : "Sample rejected."));
@@ -168,5 +190,34 @@ function ReviewPane({ id, onDone }: { id: string; onDone: () => void }) {
       </Card>
       <Toast msg={toast} onDone={() => setToast(undefined)} />
     </div>
+  );
+}
+
+function Agreement() {
+  const tr = useT();
+  const judge = useJudgeLabel();
+  const { data } = useApi<any>("/judge-agreement", 15000);
+  if (!data) return null;
+  return (
+    <Card className="mt-3" pad={false} title={tr("AI vs human agreement")}
+      sub={tr("Per judge version; the human review is the reference. Target {t} on real runs, conclusive from {n} samples.", { t: pct(data.target, 0), n: data.min_samples })}>
+      {!data.rows.length ? <Empty>{tr("No human reviews yet.")}</Empty> : (
+        <table className="tbl mt-2">
+          <thead><tr><th>{tr("Judge")}</th><th>{tr("Data")}</th><th className="text-right">{tr("Reviews")}</th><th className="text-right">{tr("Verdict agreement")}</th><th>{tr("Mean score difference")}</th><th>{tr("Conclusion")}</th></tr></thead>
+          <tbody>
+            {data.rows.map((r: any) => (
+              <tr key={r.judge_version + r.origin}>
+                <td className="mono text-[11.5px]">{judge(r.judge_version)}</td><td><Origin o={r.origin} /></td>
+                <td className="text-right num">{r.n}{r.no_verdict > 0 && <div className="faint text-[11.5px]">{tr("+{n} without an AI verdict, not counted", { n: r.no_verdict })}</div>}</td>
+                <td className="text-right num">{r.agreement == null ? "–" : pct(r.agreement, 0)}</td>
+                <td className="text-[12px] muted">{Object.entries<number>(r.score_diff).map(([k, v]) => `${tr(k)} ${fx(v)}`).join(" · ") || "–"}</td>
+                <td className="text-[12.5px]">{!r.conclusive ? <span className="faint">{tr(r.origin === "real" ? "too few samples to conclude" : "mock runs never decide")}</span>
+                  : <span style={{ color: r.meets_target ? "var(--good)" : "var(--bad)" }}>{tr(r.meets_target ? "meets the target" : "below the target")}</span>}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Card>
   );
 }

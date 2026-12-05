@@ -7,7 +7,10 @@ requirements into structured, versioned evaluation tasks, run them through agent
 result against a weighted rubric, route uncertain cases to human review, and compare versions on a frozen
 benchmark so you know whether a change actually helped, what broke, and what to fix next.
 
-Specification: [`spec.md`](spec.md) (v1.1). Everything below is implemented and covered by tests.
+Specification: [`LDPS_Spec_v2.0.md`](LDPS_Spec_v2.0.md) (changes on top of [`LDPS_Spec_v1.1.md`](LDPS_Spec_v1.1.md)).
+The v2 code (defects F1 to F7, items U1 to U11, design decisions §4) is implemented and covered by automated tests.
+The real-use evidence in §6.2 (V1 to V6) is a separate matter: see [`docs/v2_evidence.md`](docs/v2_evidence.md) for what
+has been checked and what is still open.
 
 ```
 Requirement → Task → Taxonomy → Subtasks → Rubric → Agent execution → Trajectory + artifacts
@@ -20,14 +23,14 @@ Requirement → Task → Taxonomy → Subtasks → Rubric → Agent execution �
 |---|---|
 | Overview | KPIs (tasks, executions, success rate, quality, pending reviews, dataset versions, latest benchmark, real runs), version trend, failure and category distributions, recent executions. Every KPI and chart drills down. |
 | Live Playground | Type a requirement and watch 8 real stages run: parsing, taxonomy, decomposition, rubric, execution (mock V1/V2/V3 and the real 万镜 Agent), artifacts, AI evaluation, final report. Add the task to a dataset in one click. |
-| Requirements | Add real or expert requirements, preview the parse, generate tasks, template variants (SYNTHETIC) and edge cases (EDGE). |
+| Requirements | Add real or expert requirements and preview the parse. Publish at once, or save a draft, correct what was parsed, confirm, then publish. Near-duplicate tasks are shown as a hint. Generate template variants (SYNTHETIC), edge cases (EDGE) or model-written candidates that a person accepts one by one. |
 | Task Explorer | Search and filter tasks; task detail with provenance, parsed slots, subtasks, rubric, all executions, and run buttons per agent version. |
 | Taxonomy | Coverage sunburst over tax-v1, gaps, editable keywords and capabilities, add subcategories. |
 | Rubric Editor | Edit criteria, weights, hard/soft type and verification method. Saving creates a new version; results keep pointing at the version they were scored with. |
-| Executions | Every run with filters; the three-pane trace viewer (timeline, step / tool-call detail, video and artifacts) with per-criterion evaluation evidence from every judge. |
-| Video Review | Queue routed by review-policy-v1; play the video, re-score criteria, confirm / override / reject. The human verdict becomes final and is labelled VERIFIED. |
-| Datasets | Versioned datasets with leakage-safe dev / val / hidden splits, quality checks, publish (immutable) and freeze (needs an approver), run a benchmark. |
-| Benchmarks | V1 vs V2 vs V3 (and REAL): grouped metrics, release trend, category × version heatmap, quality vs cost, per-task diff with regressions highlighted. |
+| Executions | Every run with filters; the three-pane trace viewer (timeline, step / tool-call detail, video and artifacts) with per-criterion evidence from every judge. Cancel a running one, evaluate again, repeat the scoring to measure stability, import a finished 万镜 project. |
+| Video Review | Queue routed by review-policy-v2; play the video, re-score criteria, confirm / override / reject. The human verdict becomes final and is labelled VERIFIED. Hidden samples are opened under a reviewer name, and each opening is logged. Shows AI vs human agreement per judge version. |
+| Datasets | Versioned datasets with leakage-safe dev / val / hidden splits, quality checks, publish (immutable) and freeze. Freezing needs an approver, enough hidden samples, and a human-reviewed reference run for each of them. Start a new version from an earlier one, run a benchmark. |
+| Benchmarks | V1 vs V2 vs V3 (and REAL): grouped metrics, release trend, category × version heatmap, quality vs cost, per-task diff with regressions highlighted and filters by category, difficulty and source. Real runs show a cost estimate and need confirmation; a run can be cancelled; failed tasks can be added to a dataset as regression samples. Warns when two runs used different judges, scoring or data. |
 | Failure Analysis | Failure taxonomy distribution, failure rate by task type and difficulty, category × version heatmap, how failures change across versions, worst cases with links to traces. |
 | Improvements | Proposals generated from benchmark failures (template or Qwen), accept / implement / verify against the next run, with improved and regressed categories. |
 
@@ -47,6 +50,10 @@ Windows: double-click `start.bat`. macOS / Linux: `./start.sh`. Then open http:/
 The first start creates `.venv`, installs the Python dependencies, builds the UI if `web/` is missing and npm is
 available, and seeds sample data plus three preset benchmarks (about 3 minutes, all offline). Later starts take a
 few seconds.
+
+Upgrading from v1.1: just start it. An existing `data/ldps.db` is upgraded in place at the first start (also by
+`python -m backend.migrate`); the old file is kept as `data/ldps.db.pre-v2.bak`. No record is deleted; old scores keep
+their judge version (`judges-v1`) and requirements stored as "confirmed" become "published".
 
 Requirements: Python 3.11+. Node.js 20+ only if you want to rebuild the UI (`web/` is a static export served by
 FastAPI, so no Node at runtime). ffmpeg is bundled through `imageio-ffmpeg`.
@@ -76,56 +83,78 @@ Input: "Generate a 10-second cinematic video of a person running on a beach at s
 | Rubric | 7 criteria: 3 hard (duration, aspect ratio, playable), 4 soft (subject, setting, action, style), weights sum to 100 |
 | V1 | renders a 6 s clip → hard constraint "duration" fails → task fails, category Constraint Violation |
 | V2 | all hard constraints pass, quality ≥ 0.70 → success |
-| Benchmarks | on the frozen "Video Agent Core" v1 set: V1 12 %, V2 73 %, V3 85 % success (seeded offline, before any real import); V3 fixes subtitle tasks but regresses some 9:16 tasks (regression rate > 0), visible in Benchmarks and Improvements |
+| Benchmarks | on the published "Video Agent Core" v1 set: V1 12 %, V2 73 %, V3 85 % success (seeded offline, before any real import); V3 fixes subtitle tasks but regresses some 9:16 tasks (regression rate > 0), visible in Benchmarks and Improvements |
 
 ## Real agent and model judges
 
 - Real video agent: start the sibling [万镜 Agent](https://github.com/leochen0109/wanjing-agent-local) (`../start.bat`,
   port 8765). Its status shows in the sidebar; tick "REAL" in the Playground or use the run buttons on a task. Real runs
-  call paid DashScope APIs and take minutes; they are labelled REAL and stored with their full transcript, tool calls,
-  scene images, clips, audio and the final film.
-- Import an existing 万镜 project: `POST /api/executions/import-wanjing` (no body: newest finished project next to this
-  folder). `backend.seed` imports finished projects automatically.
-- Qwen parser and Qwen3-VL judge: set `DASHSCOPE_API_KEY` (or let LDPS reuse the key saved by 万镜 Agent). Without a key,
-  or with `LDPS_OFFLINE=1`, everything runs on the rule parser, the rule judge and the heuristic judge for mock output.
-  Real executions without a VLM get N/A on visual criteria and are routed to human review (insufficient evidence).
+  call paid DashScope APIs and take minutes, so the UI asks first. They are labelled REAL and stored with their
+  transcript, tool calls, keyframes, subtitles, the final film, the agent's settings and the retry count.
+- Agent versions: the agent reports its version at `/api/meta`, and each build is registered separately
+  (`REAL·xxxxxx`), so results from different builds are never mixed or reused. An agent that reports no version can
+  do single runs but not benchmarks.
+- Cancel and cost cap: a run or a benchmark can be cancelled (finished results are kept). A run whose estimated cost
+  passes `LDPS_REAL_COST_CAP_USD` (15 USD) is stopped. The agent checks for a cancel only between its steps, so a
+  step already in progress still finishes and is billed; the platform waits and records whether the agent stopped.
+  All amounts are estimates; the agent's own bill is what counts.
+- Import an existing 万镜 project: the button on the Executions page, or `POST /api/executions/import-wanjing` (no body:
+  newest finished project next to this folder). `backend.seed` imports finished projects automatically.
+- Qwen parser, task writer and Qwen3-VL judge: set `DASHSCOPE_API_KEY` (or let LDPS reuse the key saved by 万镜 Agent).
+  Without a key, or with `LDPS_OFFLINE=1`, everything runs on the rule parser, templates, the rule judge and the
+  heuristic judge for mock output. Real executions without a VLM get N/A on visual criteria and are routed to human
+  review (insufficient evidence).
 
 ## How scoring works (scoring-v1)
 
 - Each criterion scores 0 to 1 or N/A. Hard criteria are checked by rules on the actual file: duration within
   max(0.5 s, 5 %) (15 % when the request says "about"), aspect ratio within 2 %, first frame decodes, short side ≥
   resolution, subtitle track or SRT, audio track. Soft criteria use the VLM judge (real runs) or the heuristic judge
-  (mock runs, reads the mock manifest, labelled).
+  (mock runs, reads the mock manifest, labelled). The VLM also checks that the picture is intact, so it can disagree
+  with the file check and send the run to a human.
 - Weighted score = Σ weight × score over non-N/A criteria. Success = execution succeeded, every hard criterion passes,
   and weighted score ≥ 0.70. If more than 30 % of the weight is N/A the verdict is "needs review".
-- Review routing (review-policy-v1): low confidence (< 0.7), judge conflict (Δ ≥ 0.5), samples entering the hidden test
-  set, unknown failures, insufficient evidence, and a deterministic 10 % spot check.
-- Splits (split-v1): requirement families plus near-duplicates (character 3-gram Jaccard ≥ 0.6) are grouped and hashed
-  into dev 60 % / val 20 % / hidden 20 %, so near-duplicates never straddle splits. Hidden tasks are masked everywhere
-  except benchmarks and never reused by the Playground.
+- Only an approved rubric version is used for scoring. A saved draft has no effect until it is approved.
+- Judge versions are built from the model name, a hash of the prompt and the frame-sampling settings. A stored score
+  is reused only when rubric, judge version and scoring version all match; old scores are kept, never rewritten.
+- Repeat scoring scores one video N times (default 5) with the same judges and reports verdict agreement and the
+  standard deviation. If the verdicts differ, the run goes to review (`unstable_verdict`).
+- Review routing (review-policy-v2): low confidence (< 0.7), judge conflict (Δ ≥ 0.5), samples entering the hidden test
+  set, unknown failures, insufficient evidence, unstable verdicts, and a deterministic 10 % spot check.
+- AI vs human agreement is counted per judge version, with the human review as the reference. Runs the AI could not
+  judge are counted apart. Below 30 real samples the number is shown without a conclusion; the target is 80 %.
+- Splits (split-v2): requirement families plus near-duplicates (character 3-gram Jaccard ≥ 0.6) are grouped and hashed
+  into dev 60 % / val 20 % / hidden 20 %. An assigned split never moves. Freezing needs at least 10 hidden samples and
+  at least 15 %; a version that falls short is blocked, with the number still needed.
+- Hidden samples show a placeholder on every page (benchmarks included); scores stay visible. The only way to read one
+  is the review entry, which asks for a name and writes an access log. This is a guard against accidental tuning, not
+  access control: the platform has no user accounts.
 
 Every annotation stores the rubric version, judge bundle and scoring version; every benchmark run stores the dataset
-version, rubric, judges and scoring version, and reuses cached executions, so re-running it gives identical numbers.
+version, rubric, judges and scoring version, and reuses cached executions.
 
 ## Project layout
 
 ```
-spec.md                  the specification (v1.1)
+LDPS_Spec_v1.1.md        the v1.1 specification
+LDPS_Spec_v2.0.md        the v2.0 specification (changes only)
 start.bat / start.sh     one-command start
 backend/
   main.py                FastAPI app, serves web/ and /api
   api/routes.py          REST API (spec §5.10), OpenAPI at /docs
   core/                  config, db (SQLAlchemy 2), ids, versions, media (ffmpeg)
   models.py              all entities (spec §5.3–5.4)
+  migrate.py             upgrades an older database in place
   services/              requirement, taxonomy, decomposition, rubric, execution, annotation,
-                         dataset, benchmark, analysis, playground, llm
+                         dataset, benchmark, analysis, playground, llm, visibility (hidden samples),
+                         recovery (cleans up after a restart)
   adapters/              mock_agent (V1/V2/V3), wanjing (real agent over HTTP)
   evaluation/            judges (rule / heuristic / VLM), scoring (pure functions)
   seed.py                sample data and preset benchmarks
 frontend/                Next.js 16 + React 19 + TypeScript + Tailwind 4 + ECharts (static export → web/)
 web/                     prebuilt UI
 tests/                   unit / integration / e2e (Playwright)
-docs/                    architecture, data model, workflow, demo script
+docs/                    architecture, data model, workflow, demo script, v2 evidence
 data/                    SQLite DB and artifacts (created at runtime, git-ignored)
 ```
 
@@ -133,7 +162,7 @@ data/                    SQLite DB and artifacts (created at runtime, git-ignore
 
 ```bash
 pip install -r requirements-dev.txt && python -m playwright install chromium
-python -m pytest            # 39 tests: unit, API integration, and browser tests of every page and the language switch
+python -m pytest            # 91 tests: unit, API integration, and browser tests of the pages and main flows
 ```
 
 The suite runs offline on a temporary data directory. The e2e test is skipped when `web/` is not built or no browser is
@@ -141,7 +170,7 @@ installed.
 
 ## Configuration
 
-See [`.env.example`](.env.example). PostgreSQL: set `DATABASE_URL=postgresql+psycopg://…` and
+See [`.env.example`](.env.example) (repeat count, cost cap, hidden-set minimum, agreement target and more). PostgreSQL: set `DATABASE_URL=postgresql+psycopg://…` and
 `pip install "psycopg[binary]"`, or use `docker compose up --build` (after building the UI).
 
 ## Limits
@@ -151,3 +180,5 @@ See [`.env.example`](.env.example). PostgreSQL: set `DATABASE_URL=postgresql+psy
 - Mock tasks such as trim / export / understanding are simulated as rendered clips; only the real agent produces real
   edits.
 - The PostgreSQL path is wired (SQLAlchemy + docker-compose) but the automated tests run on SQLite.
+- Cost figures are estimates (`LDPS_REAL_COST_PER_S_USD`, taken from one imported film).
+- Benchmark filters by category, difficulty and source apply to the per-task comparison, not to the summary cards.

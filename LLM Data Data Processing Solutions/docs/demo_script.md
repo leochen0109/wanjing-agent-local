@@ -13,7 +13,7 @@ set a DashScope key for the Qwen parser and VLM judge. Everything below also wor
 | 1:00 | Stages 5–6 | Both agents run; the trajectory streams; two real MP4 files appear, watermarked MOCK. |
 | 1:30 | Stage 7 | V1: duration 6.00 s vs 10 s → hard constraint fails → Constraint Violation. V2: all hard pass, quality ≥ 0.70 → PASS. Every score has evidence. |
 | 1:50 | Final report → "Trace" on V1 | Three-pane trace viewer: timeline, `generate_video` tool call args (duration_s 6.0), the output file. |
-| 2:10 | Benchmarks | Same frozen dataset, rubric, judges, scoring for V1/V2/V3. Category heatmap; per-task diff tab "Regressions": V3 turned some 9:16 tasks into 1:1. |
+| 2:10 | Benchmarks | Same published dataset version, rubric, judges, scoring for V1/V2/V3. Category heatmap; per-task diff tab "Regressions": V3 turned some 9:16 tasks into 1:1. |
 | 2:35 | Improvements | Proposals generated from V1 and V2 failures, verified on the next version: success up, regressed tasks listed. |
 | 2:50 | Video Review (optional) | Queue routed by low confidence / spot check; override a score → VERIFIED becomes the final verdict. |
 

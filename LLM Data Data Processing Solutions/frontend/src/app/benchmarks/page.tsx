@@ -3,9 +3,9 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import React, { useMemo, useState } from "react";
 import { Chart, agentHex, base, heatInk } from "@/components/Chart";
-import { Agent, Card, Empty, ErrorBox, Icon, Kpi, Loading, Origin, PageHead, Score, Status, Tabs, Toast, Verdict } from "@/components/ui";
-import { api, ago, fx, pct, secs, setQuery, usd, useApi, useQuery } from "@/lib/api";
-import { useT } from "@/lib/i18n";
+import { Agent, Card, Empty, ErrorBox, Icon, Kpi, Loading, Origin, PageHead, Score, Status, Tabs, Toast, useJudgeLabel, Verdict } from "@/components/ui";
+import { agentFamily, api, ago, fx, pct, secs, setQuery, short, usd, useApi, useQuery } from "@/lib/api";
+import { maskText, useT } from "@/lib/i18n";
 
 export default function Benchmarks() {
   const q = useQuery();
@@ -23,7 +23,7 @@ function pickDefault(runs: any[]): string[] {
   const latest: Record<string, any> = {};
   for (const r of done.filter((r) => r.dataset_version_id === dv)) if (!latest[r.label]) latest[r.label] = r;
   const order = ["V1", "V2", "V3", "REAL"];
-  return Object.values(latest).sort((a: any, b: any) => order.indexOf(a.label) - order.indexOf(b.label)).map((r: any) => r.id);
+  return Object.values(latest).sort((a: any, b: any) => order.indexOf(agentFamily(a.label)) - order.indexOf(agentFamily(b.label))).map((r: any) => r.id);
 }
 
 function Compare({ runs, ids }: { runs: any[]; ids: string | null }) {
@@ -32,6 +32,8 @@ function Compare({ runs, ids }: { runs: any[]; ids: string | null }) {
   const sel = ids ? ids.split(",") : pickDefault(runs);
   const cmp = useApi<any>(sel.length ? `/benchmarks/compare?ids=${sel.join(",")}` : null);
   const [only, setOnly] = useState<"all" | "diff" | "regress">("diff");
+  const [filters, setFilters] = useState<{ category: string; difficulty: string; origin: string }>({ category: "", difficulty: "", origin: "" });
+  const judge = useJudgeLabel();
   const toggle = (rid: string) => {
     const n = sel.includes(rid) ? sel.filter((x) => x !== rid) : [...sel, rid];
     setQuery({ ids: n.join(",") || null }, true);
@@ -40,15 +42,20 @@ function Compare({ runs, ids }: { runs: any[]; ids: string | null }) {
   const labels: string[] = c?.labels || [];
   const R = c?.runs || [];
   const cats: string[] = useMemo(() => [...new Set<string>(R.flatMap((r: any) => Object.keys(r.metrics?.category_success || {})))].sort(), [R]);
+  // taxonomy matches either level: a category or one of its subcategories
+  const pool: any[] = useMemo(() => (c?.tasks || []).filter((t: any) =>
+    (!filters.category || t.parent_category === filters.category || t.subcategory === filters.category) &&
+    (!filters.difficulty || t.difficulty === filters.difficulty) && (!filters.origin || t.origin === filters.origin)), [c, filters]);
+  const filtered = !!(filters.category || filters.difficulty || filters.origin);
   const rows = useMemo(() => {
-    if (!c) return [];
-    return c.tasks.filter((t: any) => {
+    return pool.filter((t: any) => {
       const v = labels.map((l) => t.scores[l]?.success);
       if (only === "diff") return new Set(v.filter((x) => x !== undefined)).size > 1;
       if (only === "regress") return v.some((x, i) => i > 0 && v[i - 1] === true && x === false);
       return true;
     });
-  }, [c, only, labels]);
+  }, [pool, only, labels]);
+  const uniq = (key: string) => [...new Set<string>((c?.tasks || []).map((t: any) => t[key]).filter(Boolean))].sort();
 
   return (
     <div className="fade-in">
@@ -69,7 +76,7 @@ function Compare({ runs, ids }: { runs: any[]; ids: string | null }) {
                   <td className="num">{pct(r.metrics?.success_rate)}</td>
                   <td className="num">{fx(r.metrics?.avg_quality)}</td>
                   <td className="num" style={{ color: r.metrics?.regression_rate ? "var(--bad)" : undefined }}>{r.metrics?.regression_rate === undefined ? "–" : pct(r.metrics.regression_rate)}</td>
-                  <td className="mono text-[11px] faint">{r.rubric_version} · {r.judge_version} · {r.scoring_version}</td>
+                  <td className="mono text-[11px] faint">{r.rubric_version} · {judge(r.judge_version)} · {r.scoring_version}</td>
                   <td className="faint text-[12px]">{ago(r.created_at)}</td>
                 </tr>
               ))}
@@ -81,6 +88,13 @@ function Compare({ runs, ids }: { runs: any[]; ids: string | null }) {
 
       {!sel.length ? null : !c ? <Loading /> : (
         <>
+          {c.warnings?.length > 0 && (
+            <div className="card p-3 mt-3 text-[12.5px]" data-testid="compare-warnings" style={{ background: "var(--warn-soft)", color: "var(--warn)" }}>
+              {c.warnings.map((w: any) => (
+                <div key={w.type}><Icon k="warn" size={12} /> {tr(w.message)} <span className="mono">{w.values.map((v: string) => (w.type === "judge_version" ? judge(v) : short(v))).join(" | ")}</span></div>
+              ))}
+            </div>
+          )}
           <div className="grid gap-3 mt-3" style={{ gridTemplateColumns: `repeat(${Math.max(1, R.length)}, minmax(0, 1fr))` }}>
             {R.map((r: any) => (
               <div key={r.id} className="card p-4">
@@ -170,13 +184,33 @@ function Compare({ runs, ids }: { runs: any[]; ids: string | null }) {
 
           <Card className="mt-3" pad={false} title={tr("Per-task score differences")} sub={tr("Regressions are tasks that passed on the previous version and fail on the next")}
             right={<Tabs value={only} onChange={setOnly} items={[["diff", "Changed"], ["regress", "Regressions"], ["all", "All"]]} />}>
+            <div className="flex flex-wrap items-center gap-2 px-4 pt-3" data-testid="compare-filters">
+              <select className="select w-auto" aria-label={tr("Category")} value={filters.category} onChange={(e) => setFilters({ ...filters, category: e.target.value })}>
+                <option value="">{tr("All categories")}</option>
+                {uniq("parent_category").map((x) => <option key={"p" + x} value={x}>{tr(x)}</option>)}
+                {uniq("subcategory").map((x) => <option key={x} value={x}>{"　" + tr(x)}</option>)}
+              </select>
+              <select className="select w-auto" aria-label={tr("Difficulty")} value={filters.difficulty} onChange={(e) => setFilters({ ...filters, difficulty: e.target.value })}>
+                <option value="">{tr("Any difficulty")}</option>{uniq("difficulty").map((x) => <option key={x} value={x}>{tr(x)}</option>)}
+              </select>
+              <select className="select w-auto" aria-label={tr("Source")} value={filters.origin} onChange={(e) => setFilters({ ...filters, origin: e.target.value })}>
+                <option value="">{tr("Any source")}</option>{uniq("origin").map((x) => <option key={x} value={x}>{tr(x)}</option>)}
+              </select>
+              <span className="text-[12px] faint">{tr("{n} tasks", { n: pool.length })}</span>
+              {filtered && labels.map((l) => {
+                const scored = pool.map((t: any) => t.scores[l]).filter(Boolean);
+                return scored.length > 0 && (
+                  <span key={l} className="tag">{l}: {tr("success {s} · quality {q} (on {n})", { s: pct(scored.filter((x: any) => x.success).length / scored.length, 0), q: fx(scored.reduce((a: number, x: any) => a + x.score, 0) / scored.length), n: scored.length })}</span>
+                );
+              })}
+            </div>
             <div className="overflow-auto scroll-thin max-h-[520px] mt-2">
               <table className="tbl">
                 <thead><tr><th>{tr("Task")}</th><th>{tr("Category")}</th><th>{tr("Split")}</th>{labels.map((l) => <th key={l}><Agent label={l} /></th>)}</tr></thead>
                 <tbody>
                   {rows.map((t: any) => (
                     <tr key={t.task_id}>
-                      <td className="max-w-[360px] truncate" title={t.title}>{t.title}</td>
+                      <td className="max-w-[360px] truncate" title={t.title}>{maskText(t.title)}</td>
                       <td className="text-[12.5px] muted">{tr(t.subcategory)}</td>
                       <td><span className="tag">{tr(t.split)}</span></td>
                       {labels.map((l, i) => {
@@ -231,6 +265,9 @@ function RunDetail({ id }: { id: string }) {
   const { data: r, error } = useApi<any>(`/benchmarks/${id}`, (d) => (d && (d.status === "running" || d.status === "pending") ? 1500 : false));
   const [toast, setToast] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const [added, setAdded] = useState<any>();
+  const [err, setErr] = useState<Error>();
+  const judge = useJudgeLabel();
   if (error) return <ErrorBox error={error} />;
   if (!r) return <Loading />;
   const m = r.metrics || {};
@@ -243,17 +280,46 @@ function RunDetail({ id }: { id: string }) {
     } catch (e: any) { setToast(e.message); } finally { setBusy(false); }
   }
   const fails = Object.entries<number>(m.failure_categories || {});
+  const live = r.status === "running" || r.status === "pending";
+  const failed = r.results.filter((x: any) => !x.success).length;
+  async function cancel() {
+    setErr(undefined);
+    try {
+      const res = await api(`/benchmarks/${id}/cancel`, { body: {} });
+      setToast(tr(res.status === "cancelled" ? "Cancelled." : "Cancel requested: the run stops at its next step."));
+    } catch (e: any) { setErr(e); }
+  }
+  async function regressions() {
+    setErr(undefined);
+    try { setAdded(await api(`/benchmarks/${id}/regressions`, { body: {} })); } catch (e: any) { setErr(e); }
+  }
   return (
     <div className="fade-in">
       <div className="text-[12.5px] mb-1"><Link href="/benchmarks/" className="muted hover:underline">{tr("Benchmarks")}</Link><span className="faint"> / {r.id}</span></div>
       <PageHead title={r.name} sub={<span className="flex flex-wrap items-center gap-2"><Agent label={r.agent.label} /><span className="mono faint text-[12px]">{r.agent.key}</span>
         <Status s={r.status} /><span className="tag mono">{tr("dataset v{v} ({s})", { v: r.dataset_version.version, s: tr(r.dataset_version.status) })}</span>
-        <span className="tag mono">{r.rubric_version}</span><span className="tag mono">{r.judge_version}</span><span className="tag mono">{r.scoring_version}</span><span className="tag">{tr("splits: {s}", { s: r.splits.map((x: string) => tr(x)).join(", ") })}</span></span>}
+        <span className="tag mono">{r.rubric_version}</span><span className="tag mono">{judge(r.judge_version)}</span><span className="tag mono">{r.scoring_version}</span><span className="tag">{tr("splits: {s}", { s: r.splits.map((x: string) => tr(x)).join(", ") })}</span></span>}
         right={<>
           {r.baseline_run_id && <Link className="btn" href={`/benchmarks/?ids=${r.baseline_run_id},${r.id}`}>{tr("Compare with baseline")}</Link>}
+          {live && <button className="btn" onClick={cancel} style={{ color: "var(--bad)" }}>{tr("Cancel benchmark")}</button>}
+          {!live && failed > 0 && <button className="btn" onClick={regressions} disabled={!!added}>{tr("Add {n} failed task(s) as regression samples", { n: failed })}</button>}
           <button className="btn btn-primary" disabled={busy || r.status !== "done"} onClick={suggest}>{tr("Suggest improvements")}</button>
         </>} />
-      {r.status !== "done" && <div className="card p-4 mb-3 flex items-center gap-3"><Progress p={r.progress} /><span className="faint text-[13px]">{tr("Executing and scoring every sample…")}</span></div>}
+      {live && <div className="card p-4 mb-3 flex items-center gap-3"><Progress p={r.progress} /><span className="faint text-[13px]">{tr("Executing and scoring every sample…")}</span></div>}
+      {!live && r.status !== "done" && (
+        <div className="card p-3 mb-3 text-[13px]" style={{ background: "var(--warn-soft)", color: "var(--warn)" }}>
+          {tr("This benchmark did not finish ({s}). The numbers below cover only the samples that completed.", { s: tr(r.status) })}
+          {m.error && <div className="mt-1">{m.error}</div>}
+          {m.skipped_tasks?.length > 0 && <div className="mt-1">{tr("{n} sample(s) not run.", { n: m.skipped_tasks.length })}</div>}
+        </div>
+      )}
+      <ErrorBox error={err} />
+      {added && (
+        <div className="card p-3 mb-3 text-[13px]" data-testid="regressions-added">
+          {tr("{n} regression sample(s) added in a new draft version v{v}.", { n: added.added_as_regression, v: added.version })}{" "}
+          <Link className="underline" href={`/datasets/?v=${added.dataset_version_id}`}>{tr("Open it →")}</Link>
+        </div>
+      )}
       <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
         <Kpi label={tr("Success rate")} value={pct(m.success_rate)} />
         <Kpi label={tr("Avg quality")} value={fx(m.avg_quality)} />
@@ -298,7 +364,7 @@ function RunDetail({ id }: { id: string }) {
                 const imp = m.improved_tasks?.includes(x.task_id);
                 return (
                   <tr key={x.id} className="click" onClick={() => router.push(`/executions/?id=${x.execution_id}`)} style={reg ? { background: "var(--bad-soft)" } : undefined}>
-                    <td className="max-w-[360px] truncate">{x.title}</td><td className="text-[12.5px] muted">{tr(x.subcategory)}</td><td><span className="tag">{tr(x.split)}</span></td>
+                    <td className="max-w-[360px] truncate">{maskText(x.title)}</td><td className="text-[12.5px] muted">{tr(x.subcategory)}</td><td><span className="tag">{tr(x.split)}</span></td>
                     <td><Origin o={x.origin} /></td><td><Verdict success={x.success} /></td><td><Score v={x.weighted_score} /></td>
                     <td className="text-[12.5px] muted">{x.failure_category ? tr(x.failure_category) : "–"}</td>
                     <td className="text-[11.5px] font-semibold">{reg ? <span style={{ color: "var(--bad)" }}>{tr("▼ regressed")}</span> : imp ? <span style={{ color: "var(--good)" }}>{tr("▲ fixed")}</span> : ""}</td>

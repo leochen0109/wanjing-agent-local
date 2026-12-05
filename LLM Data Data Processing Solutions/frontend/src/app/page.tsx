@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { Chart, base, agentHex } from "@/components/Chart";
 import { Agent, Card, ErrorBox, Kpi, Loading, Origin, PageHead, Score, Verdict } from "@/components/ui";
 import { ago, fx, pct, useApi } from "@/lib/api";
-import { useT } from "@/lib/i18n";
+import { maskText, useT } from "@/lib/i18n";
 
 export default function Overview() {
   const tr = useT();
@@ -28,7 +28,7 @@ export default function Overview() {
         <Kpi label={tr("Total executions")} value={k.total_executions} sub={tr("{r} real · {m} mock", { r: k.real_executions, m: k.total_executions - k.real_executions })} href="/executions/" />
         <Kpi label={tr("Task success rate")} value={pct(k.task_success_rate)} sub={tr("final verdict, human review wins")} href="/failures/" />
         <Kpi label={tr("Average quality score")} value={fx(k.avg_quality)} sub={tr("weighted rubric score, 0–1")} href="/executions/" />
-        <Kpi label={tr("Pending human reviews")} value={k.pending_reviews} tone={k.pending_reviews ? "warn" : undefined} sub={tr("routed by review-policy-v1")} href="/reviews/" />
+        <Kpi label={tr("Pending human reviews")} value={k.pending_reviews} tone={k.pending_reviews ? "warn" : undefined} sub={tr("routed by review-policy-v2")} href="/reviews/" />
         <Kpi label={tr("Active dataset versions")} value={k.active_dataset_versions} sub={tr("published or frozen")} href="/datasets/" />
         <Kpi label={tr("Latest benchmark")} value={lb ? <span className="inline-flex items-center gap-2"><Agent label={lb.label} /><span>{pct(lb.success_rate, 0)}</span></span> : "–"} sub={lb ? lb.name : tr("no runs yet")} href={lb ? `/benchmarks/?id=${lb.run_id}` : "/benchmarks/"} />
         <Kpi label={tr("Real agent executions")} value={k.real_executions} tone={k.real_executions ? "good" : undefined} sub={tr("万镜 Agent (REAL label)")} href="/executions/?mode=real" />
@@ -91,7 +91,7 @@ export default function Overview() {
               <tbody>
                 {data.recent.map((r: any) => (
                   <tr key={r.execution_id} className="click" onClick={() => router.push(`/executions/?id=${r.execution_id}`)}>
-                    <td className="max-w-[320px] truncate" title={r.title}>{r.title}<div className="faint text-[11.5px]">{tr(r.category)} · {tr(r.difficulty)}</div></td>
+                    <td className="max-w-[320px] truncate" title={r.title}>{maskText(r.title)}<div className="faint text-[11.5px]">{tr(r.category)} · {tr(r.difficulty)}</div></td>
                     <td><Agent label={r.agent} /></td>
                     <td><Origin o={r.verified ? "human_verified" : r.origin} /></td>
                     <td><Score v={r.score} /></td>

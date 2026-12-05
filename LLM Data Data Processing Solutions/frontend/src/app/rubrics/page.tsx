@@ -29,6 +29,15 @@ export default function Rubrics() {
 
   const total = rows.reduce((a, r) => a + (Number(r.weight) || 0), 0);
   const dirty = rb && JSON.stringify(rows.map(strip)) !== JSON.stringify(rb.criteria.map(strip));
+  async function regenerate() {
+    if (!confirm(tr("Regenerate from the template? The new version replaces your edits for all new scores."))) return;
+    setErr(undefined);
+    try {
+      const n = await api(`/tasks/${taskId}/rubric`, { body: {} });
+      setToast(tr("Regenerated from the template as v{n}; new scores use it.", { n: n.version }));
+      if (String(n.version) === version) reload(); else setQuery({ version: String(n.version) }, true);
+    } catch (e: any) { setErr(e); }
+  }
   const set = (i: number, k: string, v: any) => setRows(rows.map((r, j) => (j === i ? { ...r, [k]: v } : r)));
 
   async function save() {
@@ -65,8 +74,10 @@ export default function Rubrics() {
         <Card title={<span className="flex items-center gap-2">Rubric v{rb.version} <Status s={rb.status} /></span>}
           sub={tr("{g} · approved by {a} · {t}", { g: rb.generator, a: rb.approved_by || "–", t: when(rb.created_at) }) + (rb.note ? ` · “${rb.note}”` : "")}
           right={<div className="flex gap-2">
+            <button className="btn btn-sm" onClick={regenerate}>{tr("Regenerate from template")}</button>
             {rb.status === "draft" && <button className="btn btn-sm" onClick={approve}>{tr("Approve v{v}", { v: rb.version })}</button>}
           </div>}>
+          {rb.status === "draft" && <div className="text-[12.5px] mb-2" style={{ color: "var(--warn)" }}>{tr("This draft is not used for scoring until it is approved.")}</div>}
           <div className="overflow-auto scroll-thin">
             <table className="tbl">
               <thead><tr><th>#</th><th>{tr("Dimension")}</th><th>{tr("Description")}</th><th>{tr("Expected")}</th><th>{tr("Type")}</th><th>{tr("Verification")}</th><th className="text-right">{tr("Weight")}</th><th className="text-right">{tr("Norm.")}</th><th></th></tr></thead>

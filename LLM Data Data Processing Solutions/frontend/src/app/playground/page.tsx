@@ -36,6 +36,7 @@ export default function Playground() {
   useEffect(() => { if (run.data && run.data.status !== "running") runs.reload(); }, [run.data?.status]); // eslint-disable-line
 
   async function start() {
+    if (realAgent && sel.includes(realAgent.key) && !confirm(tr("Start a paid run of the real agent? It is cancelled if the estimated cost passes the cap."))) return;
     setErr(undefined); setBusy(true);
     try {
       const r = await api<{ id: string }>("/playground/runs", { body: { text, agents: sel, use_llm: useLlm } });
@@ -43,7 +44,7 @@ export default function Playground() {
     } catch (e: any) { setErr(e); } finally { setBusy(false); }
   }
 
-  const realAgent = agents.data?.find((a) => a.kind === "real");
+  const realAgent = agents.data?.find((a) => a.kind === "real" && a.selectable);
   const running = run.data?.status === "running";
 
   return (
@@ -59,13 +60,13 @@ export default function Playground() {
           </div>
           <div className="flex flex-wrap items-center gap-x-5 gap-y-2 mt-4 pt-3 border-t hair">
             <span className="text-[12px] faint">{tr("Agents")}</span>
-            {(agents.data || []).map((a) => {
+            {(agents.data || []).filter((a) => a.selectable).map((a) => {
               const off = a.kind === "real" && !a.health?.ok;
               return (
                 <label key={a.key} className={`flex items-center gap-2 text-[13px] ${off ? "opacity-50" : "cursor-pointer"}`} title={off ? tr("Real agent offline ({e}). Start 万镜 Agent first.", { e: a.health?.error || "" }) : tr(a.description || "")}>
                   <input type="checkbox" disabled={off} checked={sel.includes(a.key)} onChange={(e) => setSel(e.target.checked ? [...sel, a.key] : sel.filter((x) => x !== a.key))} />
                   <Agent label={a.label} keyName={a.key} />
-                  <span className="faint text-[12px]">{a.key.replace("mock-video-agent@", "mock@").replace("wanjing-video-agent@", "万镜@")}</span>
+                  <span className="faint text-[12px]">{a.kind === "real" ? `万镜@${a.health?.version_tag || "?"}` : a.key.replace("mock-video-agent@", "mock@")}</span>
                   <Origin o={a.kind === "real" ? "real" : "mock"} />
                 </label>
               );
@@ -150,6 +151,7 @@ function RunView({ run }: { run: any }) {
   const [toast, setToast] = useState<string>();
   return (
     <>
+      {run.hidden && <div className="card p-3 mt-3 text-[12.5px]" style={{ background: "var(--warn-soft)", color: "var(--warn)" }}>{tr("This run's task is now part of the hidden test set, so its content is masked.")}</div>}
       <Stepper stages={st} />
       {run.status === "failed" && <div className="mt-3"><ErrorBox error={new Error(`Pipeline failed: ${run.error}`)} /></div>}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-3 mt-3">
@@ -292,7 +294,7 @@ function ExecCard({ o, arts, evals }: { o: any; arts?: any; evals?: any }) {
       <div className="card-h"><div className="card-t"><span className="faint num font-normal mr-2">5–7</span>{tr("Agent Execution · Artifacts · AI Evaluation")}</div></div>
       <div className={`p-4 grid gap-3 ${agents.length > 1 ? "md:grid-cols-2" : ""} ${agents.length > 2 ? "2xl:grid-cols-3" : ""}`}>
         {agents.map(([key, a]) => {
-          const label = key.includes("@1.0") ? "V1" : key.includes("@2.0") ? "V2" : key.includes("@2.1") ? "V3" : "REAL";
+          const label = !key.startsWith("mock-") ? "REAL" : key.includes("@1.0") ? "V1" : key.includes("@2.0") ? "V2" : "V3";
           const vid = (arts?.[key] || []).find((x: any) => x.kind === "video");
           const ev = evals?.[key];
           return (
@@ -311,6 +313,7 @@ function ExecCard({ o, arts, evals }: { o: any; arts?: any; evals?: any }) {
               <div className="mono text-[11px] leading-[1.6] mt-2 max-h-[96px] overflow-auto scroll-thin muted">
                 {(a.events || []).map((e: string, i: number) => <div key={i} className="truncate">{e}</div>)}
               </div>
+              {a.status === "running" && a.execution_id && <CancelRun id={a.execution_id} />}
               {ev && <EvalTable ev={ev} />}
               {a.execution_id && <Link className="btn btn-sm mt-2" href={`/executions/?id=${a.execution_id}`}>{tr("Open trace →")}</Link>}
             </div>
@@ -318,6 +321,21 @@ function ExecCard({ o, arts, evals }: { o: any; arts?: any; evals?: any }) {
         })}
       </div>
     </section>
+  );
+}
+
+function CancelRun({ id }: { id: string }) {
+  const tr = useT();
+  const [state, setState] = useState("");
+  async function cancel() {
+    try { await api(`/executions/${id}/cancel`, { body: {} }); setState(tr("Cancel requested: the run stops at its next step.")); }
+    catch (e: any) { setState(e.message); }
+  }
+  return (
+    <div className="mt-2 flex items-center gap-2">
+      <button className="btn btn-sm" onClick={cancel} disabled={!!state} style={{ color: "var(--bad)" }}>{tr("Cancel run")}</button>
+      {state && <span className="text-[12px] faint">{state}</span>}
+    </div>
   );
 }
 
@@ -376,9 +394,9 @@ function ReportCard({ run, onToast }: { run: any; onToast: (m: string) => void }
               <tr key={a.execution_id}>
                 <td><Agent label={a.label} keyName={a.key} /></td>
                 <td><Origin o={a.origin} /></td>
-                <td><Verdict success={a.success} verdict={a.verdict} /></td>
-                <td><Score v={a.score} /></td>
-                <td>{a.hard_pass ? <span style={{ color: "var(--good)" }}>{tr("all pass")}</span> : <span style={{ color: "var(--bad)" }}>{tr("violated")}</span>}</td>
+                <td>{a.verdict ? <Verdict success={a.success} verdict={a.verdict} /> : <Status s={a.status} />}</td>
+                <td><Score v={a.verdict ? a.score : null} /></td>
+                <td>{!a.verdict ? <span className="faint">{tr("not scored")}</span> : a.hard_pass ? <span style={{ color: "var(--good)" }}>{tr("all pass")}</span> : <span style={{ color: "var(--bad)" }}>{tr("violated")}</span>}</td>
                 <td className="text-[12.5px] max-w-[300px]">{a.failure_category ? <><b className="font-semibold">{tr(a.failure_category)}</b><div className="faint">{tr(a.failure_reason || "")}</div></> : <span className="faint">–</span>}</td>
                 <td className="text-right num">{secs(a.latency_s)}</td>
                 <td className="text-right num">{usd(a.cost_usd)}</td>

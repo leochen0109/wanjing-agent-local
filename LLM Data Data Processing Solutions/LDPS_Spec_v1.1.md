@@ -1057,7 +1057,7 @@ sunset, with a 16:9 aspect ratio."
 
 ``` text
 LLM Data Data Processing Solutions/
-├── spec.md                 # 本规格
+├── LDPS_Spec_v1.1.md       # 本规格
 ├── README.md
 ├── start.bat / start.sh    # 一键启动（创建虚拟环境、安装依赖、初始化示例数据、启动服务）
 ├── docker-compose.yml      # 可选：PostgreSQL

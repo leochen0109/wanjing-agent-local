@@ -53,3 +53,15 @@ def dashscope_key() -> str:
 DASHSCOPE_BASE = os.getenv("DASHSCOPE_BASE", "https://dashscope.aliyuncs.com").rstrip("/")
 LLM_MODEL = os.getenv("LDPS_LLM_MODEL", "qwen3.7-plus")
 VLM_MODEL = os.getenv("LDPS_VLM_MODEL", "qwen3-vl-plus")
+
+# spec v2 §8 defaults. Each one can be changed in .env without touching code.
+HIDDEN_MIN = int(os.getenv("LDPS_HIDDEN_MIN", "10"))                       # freeze: at least this many hidden samples
+HIDDEN_MIN_FRACTION = float(os.getenv("LDPS_HIDDEN_MIN_FRACTION", "0.15"))  # ...and at least this share
+REPEAT_N = int(os.getenv("LDPS_REPEAT_N", "5"))                             # repeat scoring of one execution
+REAL_COST_CAP_USD = float(os.getenv("LDPS_REAL_COST_CAP_USD", "15"))       # per real execution (estimate)
+AGREEMENT_TARGET = float(os.getenv("LDPS_AGREEMENT_TARGET", "0.80"))       # AI vs human verdict agreement
+AGREEMENT_MIN_SAMPLES = int(os.getenv("LDPS_AGREEMENT_MIN_SAMPLES", "30"))
+REAL_POLL_S = float(os.getenv("LDPS_REAL_POLL_S", "5"))                       # how often a real run is polled
+REAL_STOP_WAIT_S = float(os.getenv("LDPS_REAL_STOP_WAIT_S", "90"))             # wait this long for a cancel to take effect
+# only for the estimate shown before a real benchmark: the one imported film was 54 s for about 9.31 USD
+REAL_COST_PER_S_USD = float(os.getenv("LDPS_REAL_COST_PER_S_USD", "0.17"))

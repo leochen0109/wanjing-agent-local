@@ -38,7 +38,7 @@ class Requirement(Entity, Base):
     parser: Mapped[str] = mapped_column(String(16), default="rule")
     parser_version: Mapped[str] = mapped_column(String(40), default="")
     provenance: Mapped[dict] = mapped_column(JSON, default=dict)
-    status: Mapped[str] = mapped_column(String(16), default="confirmed")
+    status: Mapped[str] = mapped_column(String(16), default="published")
 
 
 class TaxonomyNode(Entity, Base):
@@ -194,7 +194,7 @@ class Annotation(Entity, Base):
     execution_id: Mapped[str] = mapped_column(ForeignKey("executions.id"), index=True)
     rubric_id: Mapped[str] = mapped_column(ForeignKey("rubrics.id"))
     judge: Mapped[str] = mapped_column(String(40))              # e.g. rule+heuristic
-    judge_version: Mapped[str] = mapped_column(String(60))
+    judge_version: Mapped[str] = mapped_column(String(200))
     scoring_version: Mapped[str] = mapped_column(String(16), default="scoring-v1")
     results: Mapped[list] = mapped_column(JSON, default=list)
     weighted_score: Mapped[float] = mapped_column(Float, default=0.0)
@@ -240,7 +240,7 @@ class DatasetVersion(Entity, Base):
     dataset_id: Mapped[str] = mapped_column(ForeignKey("datasets.id"), index=True)
     version: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(12), default="draft")    # draft / published / frozen
-    split_policy: Mapped[str] = mapped_column(String(16), default="split-v1")
+    split_policy: Mapped[str] = mapped_column(String(16), default="split-v2")
     rubric_version: Mapped[str] = mapped_column(String(32), default="rubric-template-v1")
     changelog: Mapped[str] = mapped_column(Text, default="")
     sample_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -254,7 +254,7 @@ class DatasetSample(Entity, Base):
     version_id: Mapped[str] = mapped_column(ForeignKey("dataset_versions.id"), index=True)
     task_id: Mapped[str] = mapped_column(ForeignKey("tasks.id"))
     split: Mapped[str] = mapped_column(String(8))
-    sample_type: Mapped[str] = mapped_column(String(16), default="difficult")
+    sample_type: Mapped[str] = mapped_column(String(16), default="unlabelled")
     reference_execution_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
     rubric_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
 
@@ -265,7 +265,7 @@ class BenchmarkRun(Entity, Base):
     dataset_version_id: Mapped[str] = mapped_column(ForeignKey("dataset_versions.id"))
     agent_version_id: Mapped[str] = mapped_column(ForeignKey("agent_versions.id"))
     rubric_version: Mapped[str] = mapped_column(String(32))
-    judge_version: Mapped[str] = mapped_column(String(40))
+    judge_version: Mapped[str] = mapped_column(String(200))
     scoring_version: Mapped[str] = mapped_column(String(16), default="scoring-v1")
     splits: Mapped[list] = mapped_column(JSON, default=list)
     config: Mapped[dict] = mapped_column(JSON, default=dict)
@@ -320,3 +320,12 @@ class PipelineRun(Entity, Base):
     execution_ids: Mapped[list] = mapped_column(JSON, default=list)
     report: Mapped[dict] = mapped_column(JSON, default=dict)
     error: Mapped[str] = mapped_column(Text, default="")
+
+
+class AccessLog(Entity, Base):
+    """Every time hidden test content is opened or reviewed (spec v2 F3)."""
+    __tablename__ = "access_logs"
+    actor: Mapped[str] = mapped_column(String(60))
+    action: Mapped[str] = mapped_column(String(24))             # hidden_open / hidden_review
+    execution_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    task_id: Mapped[str | None] = mapped_column(String(40), nullable=True)

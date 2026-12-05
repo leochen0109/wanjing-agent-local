@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 
@@ -18,6 +19,43 @@ from ..models import (Agent, AgentVersion, Artifact, Execution, ExecutionEvent, 
 
 # in-flight trajectories (execution_id -> events), so viewers can follow a run before it is written
 LIVE: dict[str, list[dict]] = {}
+# execution ids a user asked to cancel
+CANCEL: set[str] = set()
+
+# failures of the plumbing, not of the agent: never reused from cache
+INFRA_ERRORS = {"unavailable", "version_changed", "interrupted", "adapter_exception"}
+
+
+class AgentUnavailable(RuntimeError):
+    pass
+
+
+def resolve_agent(s: Session, key: str) -> AgentVersion | None:
+    """The AgentVersion a request means. Any real-agent key means "the build that is running now" (spec v2 §4.2)."""
+    av = s.scalar(select(AgentVersion).where(AgentVersion.key == key))
+    if not (key or "").startswith(wanjing.PREFIX) and not (av and av.kind == "real"):
+        return av
+    h = wanjing.health()
+    if not h["ok"]:
+        raise AgentUnavailable("real video agent is not reachable; start 万镜 Agent (../start.bat)")
+    tag = h["version_tag"]
+    current = f"{wanjing.PREFIX}{tag}"
+    av = s.scalar(select(AgentVersion).where(AgentVersion.key == current))
+    if av:
+        return av
+    short = tag.split("+")[-1][:6]
+    av = AgentVersion(id=new_id("av"), agent_id="agt_wanjing", key=current, label=f"REAL·{short}", version=tag[:16],
+                      kind="real", released_at=time.time(),
+                      profile={"url": config.VIDEO_AGENT_URL, "version": h["version"] or {}, "price_estimates_usd": wanjing.PRICE},
+                      description="Registered from the version the running 万镜 Agent reported." if h["version"]
+                      else "The running 万镜 Agent does not report a version: single runs only, no benchmarks.")
+    s.add(av)
+    s.flush()
+    return av
+
+
+def version_known(av: AgentVersion) -> bool:
+    return av.kind != "real" or not av.key.endswith("@" + wanjing.UNKNOWN)
 
 
 def seed_agents(s: Session) -> None:
@@ -67,27 +105,45 @@ def register_artifact(s: Session, exe: Execution, a: dict) -> Artifact:
     return art
 
 
-def execute(s: Session, task: Task, av: AgentVersion, context: str = "playground", cfg: dict | None = None,
-            reuse_cache: bool = False, on_event=None) -> Execution:
+def cache_key_for(av: AgentVersion, task: Task, cfg_hash: str) -> str:
+    return sha(f"{av.key}|{task.fingerprint}|{cfg_hash}")[:32]
+
+
+def cached(s: Session, av: AgentVersion, task: Task, cfg: dict | None = None) -> Execution | None:
+    """An earlier run that may stand in for a new one: same agent build, task and settings."""
+    if not version_known(av):
+        return None
+    key = cache_key_for(av, task, config_hash(dict(cfg or {})))
+    for hit in s.scalars(select(Execution).where(Execution.cache_key == key,
+                                                Execution.status.in_(["succeeded", "needs_review", "failed", "timeout"]))
+                         .order_by(Execution.created_at)):
+        if (hit.error or {}).get("type") not in INFRA_ERRORS:
+            return hit
+    return None
+
+
+def prepare(s: Session, task: Task, av: AgentVersion, context: str = "playground", cfg: dict | None = None) -> Execution:
+    """Create the execution record in state pending and commit it, so it can be followed and cancelled."""
     cfg = dict(cfg or {})
     ch = config_hash(cfg)
     cfg["config_hash"] = ch
-    cache_key = sha(f"{av.key}|{task.fingerprint}|{ch}")[:32]
-    if reuse_cache:
-        hit = s.scalar(select(Execution).where(Execution.cache_key == cache_key, Execution.status.in_(["succeeded", "failed", "timeout"]))
-                       .order_by(Execution.created_at).limit(1))
-        if hit:
-            return hit
-    payload = task_payload(s, task)
     exe = Execution(id=new_id("exe"), task_id=task.id, agent_version_id=av.id, mode=av.kind,
-                    origin="real" if av.kind == "real" else "mock", status="running", input=payload,
-                    config=cfg, config_hash=ch, cache_key=cache_key, started_at=time.time(), context=context)
+                    origin="real" if av.kind == "real" else "mock", status="pending", input=task_payload(s, task),
+                    config=cfg, config_hash=ch, cache_key=cache_key_for(av, task, ch), context=context)
     s.add(exe)
-    # commit now: the run may take minutes (real agent) and must not hold the SQLite write lock meanwhile
+    LIVE[exe.id] = []
     s.commit()
+    return exe
+
+
+def run(s: Session, exe: Execution, on_event=None, should_cancel=None) -> Execution:
+    av = s.get(AgentVersion, exe.agent_version_id)
+    eid, payload, cfg = exe.id, dict(exe.input), dict(exe.config)
+    buf = LIVE.setdefault(eid, [])
     seq = [0]
-    buf: list[dict] = []
-    LIVE[exe.id] = buf
+
+    def wants_cancel() -> bool:
+        return eid in CANCEL or bool(should_cancel and should_cancel())
 
     def emit(stage, kind, message, data):
         seq[0] += 1
@@ -95,31 +151,87 @@ def execute(s: Session, task: Task, av: AgentVersion, context: str = "playground
         if on_event:
             on_event(stage, kind, message)
 
-    emit("start", "step", f"{av.label} ({av.key}) started", {"mode": av.kind})
+    def on_project(project_id: str):
+        exe.config = {**exe.config, "project_id": project_id}
+        s.commit()
+
+    from ..adapters.base import ExecutionResult
     try:
-        res = adapter_for(av).run(payload, cfg, config.ARTIFACT_DIR / av.label.lower(), emit)
-    except Exception as e:  # noqa: BLE001
-        from ..adapters.base import ExecutionResult
-        res = ExecutionResult(status="failed", error={"type": "adapter_exception", "message": str(e)[:500]})
-        emit("adapter", "error", str(e)[:500], {})
-    if av.kind == "real" and res.events:
-        for ev in res.events:              # full transcript from the real agent
-            emit(ev["stage"], ev["kind"], ev["message"], ev.get("data", {}))
-    for i, tc in enumerate(res.tool_calls, 1):
-        s.add(ToolCall(id=new_id("tc"), execution_id=exe.id, seq=i, name=str(tc["name"])[:60], args=tc.get("args", {}),
-                       result=tc.get("result", {}), status=tc.get("status", ""), latency_s=float(tc.get("latency_s") or 0)))
-    for a in res.artifacts:
-        register_artifact(s, exe, a)
-    exe.status, exe.error, exe.output = res.status, res.error, res.output
-    exe.latency_s, exe.est_cost_usd, exe.retry_count = res.latency_s, res.est_cost_usd, res.retry_count
-    exe.ended_at = time.time()
-    emit("end", "step" if res.status == "succeeded" else "error", f"status={res.status}", {"latency_s": res.latency_s})
-    for e in buf:
-        s.add(ExecutionEvent(id=new_id("evt"), execution_id=exe.id, seq=e["seq"], stage=str(e["stage"])[:40], kind=e["kind"],
-                             message=e["message"], data=e["data"]))
+        # commit now: the run may take minutes (real agent) and must not hold the SQLite write lock meanwhile
+        exe.status, exe.started_at = "running", time.time()
+        s.commit()
+        if wants_cancel():
+            res = ExecutionResult(status="cancelled", error={"type": "cancelled", "message": "cancelled by a user"})
+        else:
+            emit("start", "step", f"{av.label} ({av.key}) started", {"mode": av.kind})
+            try:
+                adapter = adapter_for(av)
+                adapter.cancelled, adapter.on_project = wants_cancel, on_project
+                adapter.expected_version = av.key.split("@", 1)[1] if av.kind == "real" else ""
+                res = adapter.run(payload, cfg, config.ARTIFACT_DIR / av.label.lower().replace("·", "_"), emit)
+            except Exception as e:  # noqa: BLE001
+                res = ExecutionResult(status="failed", error={"type": "adapter_exception", "message": str(e)[:500]})
+                emit("adapter", "error", str(e)[:500], {})
+        if av.kind == "real" and res.events:
+            buf[:] = [e for e in buf if not e["data"].get("live")]       # the transcript replaces the live copies
+            for ev in res.events:              # full transcript from the real agent
+                emit(ev["stage"], ev["kind"], ev["message"], ev.get("data", {}))
+        for i, tc in enumerate(res.tool_calls, 1):
+            s.add(ToolCall(id=new_id("tc"), execution_id=eid, seq=i, name=str(tc["name"])[:60], args=tc.get("args", {}),
+                           result=tc.get("result", {}), status=tc.get("status", ""), latency_s=float(tc.get("latency_s") or 0)))
+        if res.origin:
+            exe.origin = res.origin
+        for a in res.artifacts:
+            register_artifact(s, exe, a)
+        exe.status, exe.error, exe.output = res.status, res.error, res.output
+        exe.config = {**exe.config, **res.config}
+        exe.latency_s, exe.est_cost_usd, exe.retry_count = res.latency_s, res.est_cost_usd, res.retry_count
+        exe.ended_at = time.time()
+        emit("end", "step" if res.status == "succeeded" else "error", f"status={res.status}", {"latency_s": res.latency_s})
+        for i, e in enumerate(buf, 1):
+            s.add(ExecutionEvent(id=new_id("evt"), execution_id=eid, seq=i, stage=str(e["stage"])[:40], kind=e["kind"],
+                                 message=e["message"], data=e["data"]))
+        s.commit()
+        return exe
+    except Exception as err:
+        # recording the run failed: do not leave it "running" for ever
+        s.rollback()
+        row = s.get(Execution, eid)
+        if row is not None:
+            row.status, row.ended_at = "failed", time.time()
+            row.error = {"type": "adapter_exception", "message": f"could not record the run: {err}"[:500]}
+            s.commit()
+        raise
+    finally:
+        LIVE.pop(eid, None)
+        CANCEL.discard(eid)
+
+
+def execute(s: Session, task: Task, av: AgentVersion, context: str = "playground", cfg: dict | None = None,
+            reuse_cache: bool = False, on_event=None, should_cancel=None, on_created=None) -> Execution:
+    if reuse_cache:
+        hit = cached(s, av, task, cfg)
+        if hit:
+            return hit
+    exe = prepare(s, task, av, context, cfg)
+    if on_created:
+        on_created(exe.id)
+    return run(s, exe, on_event, should_cancel)
+
+
+def request_cancel(s: Session, exe: Execution) -> str:
+    if exe.status not in ("pending", "running"):
+        raise ValueError(f"this execution already finished ({exe.status})")
+    if exe.id in LIVE:
+        CANCEL.add(exe.id)                 # the thread running it writes the final state
+        return "cancel_requested"
+    # nothing is running it any more (e.g. left over from a stopped server)
+    if exe.mode == "real" and (exe.config or {}).get("project_id"):
+        wanjing.cancel_project(exe.config["project_id"])
+    exe.status, exe.ended_at = "cancelled", time.time()
+    exe.error = {"type": "cancelled", "message": "cancelled by a user"}
     s.flush()
-    LIVE.pop(exe.id, None)
-    return exe
+    return "cancelled"
 
 
 def import_wanjing(s: Session, path: str, copy_media: bool = False) -> Execution:
@@ -167,6 +279,20 @@ def import_wanjing(s: Session, path: str, copy_media: bool = False) -> Execution
     return exe
 
 
+def link_artifacts(calls: list[dict], artifacts: list[dict], mode: str) -> None:
+    """Which artifacts each step produced or touched: by file name or shot id found in its arguments and result."""
+    films = [a["id"] for a in artifacts if a["kind"] == "video"]
+    for c in calls:
+        words = set(re.findall(r"[\w\-.]+", json.dumps([c.get("args"), c.get("result")], ensure_ascii=False), re.ASCII))
+        ids = [a["id"] for a in artifacts
+               if re.split(r"[\\/]", (a.get("meta") or {}).get("rel") or a.get("path") or "")[-1] in words    # either OS's paths
+               or (a.get("meta") or {}).get("shot") in words]
+        # the mock agent's three media steps do not name files
+        if mode == "mock" and c["name"] in ("generate_video", "post_process", "export_file") and c["status"] == "ok":
+            ids = list(dict.fromkeys(ids + films[:1]))
+        c["artifact_ids"] = ids
+
+
 def detail(s: Session, exe: Execution) -> dict:
     from . import annotation
     d = exe.to_dict()
@@ -180,6 +306,7 @@ def detail(s: Session, exe: Execution) -> dict:
         d["events"] = [dict(e, id=f"live{e['seq']}") for e in list(LIVE[exe.id])]
     d["tool_calls"] = [t.to_dict() for t in s.scalars(select(ToolCall).where(ToolCall.execution_id == exe.id).order_by(ToolCall.seq))]
     d["artifacts"] = [a.to_dict() for a in s.scalars(select(Artifact).where(Artifact.execution_id == exe.id))]
+    link_artifacts(d["tool_calls"], d["artifacts"], exe.mode)
     d["annotations"] = [a.to_dict() for a in annotation.annotations(s, exe.id)]
     d["reviews"] = [r.to_dict() for r in annotation.reviews(s, exe.id)]
     d["final"] = annotation.final_verdict(s, exe.id)

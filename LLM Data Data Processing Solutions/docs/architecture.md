@@ -44,7 +44,8 @@
 
 - Mock agents draw every decision from `sha256(agent_key | task fingerprint | config hash)`; the rendered clip is
   cached by content hash, so the same inputs give byte-identical files.
-- Benchmarks reuse executions by cache key and score against the rubric id frozen into each dataset sample.
+- Benchmarks reuse executions by cache key (agent build included) and score against the rubric id frozen into each
+  dataset sample. A stored annotation is reused only if rubric, judge version and scoring version match.
 - Every annotation stores `rubric_id`, judge bundle and `scoring_version`; every benchmark run stores dataset
   version, rubric template, judges and scoring version (`backend/core/versions.py`).
 

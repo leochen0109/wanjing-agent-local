@@ -72,7 +72,7 @@ def classify_failure(rows: list[dict], exec_status: str, error: dict, manifest: 
         et = (error or {}).get("type", "")
         if et == "tool_error":
             return "Tool Usage", f"{error.get('tool')}: {error.get('message')}"
-        if et in ("unavailable", "no_output"):
+        if et in ("unavailable", "no_output", "cost_cap", "interrupted", "version_changed"):
             return "Execution", error.get("message", et)
         return "", (error or {}).get("message", "unknown failure")
     failed = [r for r in rows if r["passed"] is False]

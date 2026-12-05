@@ -41,5 +41,8 @@ def session():
 
 
 def init_db() -> None:
-    from .. import models  # noqa: F401  (register tables)
+    from .. import migrate, models  # noqa: F401  (models: register tables)
+    if migrate.is_v1(engine):
+        migrate.backup(engine)
     Base.metadata.create_all(engine)
+    migrate.upgrade(engine)

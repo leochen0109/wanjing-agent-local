@@ -47,6 +47,12 @@ def latest(s: Session, task_id: str) -> Rubric | None:
     return s.scalar(select(Rubric).where(Rubric.task_id == task_id).order_by(Rubric.version.desc()).limit(1))
 
 
+def latest_approved(s: Session, task_id: str) -> Rubric | None:
+    """The only rubric new scores and new dataset versions may use (spec v2 F4)."""
+    return s.scalar(select(Rubric).where(Rubric.task_id == task_id, Rubric.status == "approved")
+                    .order_by(Rubric.version.desc()).limit(1))
+
+
 def criteria(s: Session, rubric_id: str) -> list[RubricCriterion]:
     return list(s.scalars(select(RubricCriterion).where(RubricCriterion.rubric_id == rubric_id).order_by(RubricCriterion.code)))
 

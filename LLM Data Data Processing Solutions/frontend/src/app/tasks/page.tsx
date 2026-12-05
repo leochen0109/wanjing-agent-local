@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import React, { useState } from "react";
 import { Agent, Card, Empty, ErrorBox, Icon, KV, Loading, Origin, PageHead, Score, Status, Toast, Verdict } from "@/components/ui";
 import { api, ago, fx, setQuery, short, useApi, useQuery } from "@/lib/api";
-import { useT } from "@/lib/i18n";
+import { maskText, useT } from "@/lib/i18n";
 
 export default function Tasks() {
   const q = useQuery();
@@ -50,7 +50,7 @@ function TaskList({ q }: { q: URLSearchParams }) {
             <tbody>
               {data.map((t) => (
                 <tr key={t.id} className={t.hidden ? "" : "click"} onClick={() => !t.hidden && router.push(`/tasks/?id=${t.id}`)}>
-                  <td className="max-w-[420px]"><div className="truncate" title={t.title}>{t.title}</div><div className="faint text-[11.5px] truncate">{t.prompt}</div></td>
+                  <td className="max-w-[420px]"><div className="truncate" title={t.title}>{t.status && t.status !== "published" && <span className="mr-1.5"><Status s={t.status} /></span>}{maskText(t.title)}</div><div className="faint text-[11.5px] truncate">{t.prompt}</div></td>
                   <td className="text-[12.5px]"><span className="faint">{tr(t.parent_category)} /</span> {tr(t.subcategory)}</td>
                   <td><span className="tag">{tr(t.difficulty)}</span></td>
                   <td><Origin o={t.origin} /></td>
@@ -76,7 +76,11 @@ function TaskDetail({ id }: { id: string }) {
   const [toast, setToast] = useState<string>();
   if (error) return <><Link href="/tasks/" className="muted text-[12.5px]">{tr("← Tasks")}</Link><ErrorBox error={error} /></>;
   if (!t) return <Loading />;
+  async function setStatus(status: string) {
+    try { await api(`/tasks/${id}`, { method: "PATCH", body: { status } }); reload(); } catch (e: any) { setToast(e.message); }
+  }
   async function run(key: string) {
+    if (agents.data?.find((a) => a.key === key)?.kind === "real" && !confirm(tr("Start a paid run of the real agent? It is cancelled if the estimated cost passes the cap."))) return;
     setBusy(key);
     try {
       const r = await api(`/tasks/${id}/execute`, { body: { agent: key } });
@@ -90,7 +94,12 @@ function TaskDetail({ id }: { id: string }) {
       <div className="text-[12.5px] mb-1"><Link href="/tasks/" className="muted hover:underline">{tr("Tasks")}</Link><span className="faint"> / {t.id}</span></div>
       <PageHead title={t.title} sub={<span className="flex flex-wrap gap-2 items-center"><Origin o={t.origin} /><span className="tag">{tr(t.parent_category)} / {tr(t.subcategory)}</span><span className="tag">{tr(t.difficulty)}</span><span className="tag">{tr(t.scenario)}</span><span className="tag mono">{t.generation_method}</span></span>}
         right={<>
-          {(agents.data || []).map((a) => (
+          {t.status !== "published" && <>
+            <Status s={t.status} />
+            <button className="btn btn-sm btn-primary" onClick={() => setStatus("published")}>{tr("Publish task")}</button>
+            {t.status !== "rejected" && <button className="btn btn-sm" onClick={() => setStatus("rejected")}>{tr("Reject task")}</button>}
+          </>}
+          {(agents.data || []).filter((a) => a.selectable).map((a) => (
             <button key={a.key} className="btn" disabled={!!busy || (a.kind === "real" && !a.health?.ok)} onClick={() => run(a.key)} title={a.kind === "real" && !a.health?.ok ? tr("real agent offline") : tr("Run {k}", { k: a.key })}>
               {busy === a.key ? <Icon k="run" className="spin" /> : "▶"} <Agent label={a.label} />
             </button>

@@ -6,11 +6,12 @@ import time
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from ..core import config
 from ..core.ids import new_id
 from ..evaluation.scoring import FAILURE_TAXONOMY
-from ..models import (AgentVersion, Annotation, BenchmarkRun, DatasetVersion, Execution, ImprovementRecord, ReviewItem,
-                      Task)
-from . import annotation, llm
+from ..models import (AgentVersion, Annotation, BenchmarkRun, DatasetVersion, Execution, HumanReview,
+                      ImprovementRecord, ReviewItem, Task)
+from . import annotation, llm, visibility
 
 
 def _final_rows(s: Session, context: str | None = None) -> list[dict]:
@@ -20,8 +21,7 @@ def _final_rows(s: Session, context: str | None = None) -> list[dict]:
     rows = []
     avs = {a.id: a for a in s.scalars(select(AgentVersion))}
     tasks = {t.id: t for t in s.scalars(select(Task))}
-    from ..models import DatasetSample
-    hidden = {x.task_id for x in s.scalars(select(DatasetSample).where(DatasetSample.split == "hidden"))}
+    hidden = visibility.hidden_task_ids(s)
     for e in s.scalars(q):
         fin = annotation.final_verdict(s, e.id)
         if not fin:
@@ -31,7 +31,7 @@ def _final_rows(s: Session, context: str | None = None) -> list[dict]:
                      "status": e.status, "success": fin["success"], "score": fin["weighted_score"],
                      "failure_category": fin.get("failure_category") or "", "category": t.subcategory if t else "",
                      "parent": t.parent_category if t else "", "difficulty": t.difficulty if t else "",
-                     "task_id": e.task_id, "title": "🔒 hidden test sample" if e.task_id in hidden else (t.title if t else ""),
+                     "task_id": e.task_id, "title": visibility.MASK if e.task_id in hidden else (t.title if t else ""),
                      "hidden": e.task_id in hidden, "created_at": e.created_at,
                      "latency_s": e.latency_s, "cost": e.est_cost_usd, "verified": fin["source"] == "human_review"})
     return rows
@@ -75,6 +75,11 @@ def overview(s: Session) -> dict:
     }
 
 
+def same_agent(label: str, wanted: str) -> bool:
+    """Every real build has its own label (REAL·1a2b3c); asking for "REAL" means all of them."""
+    return label == wanted or label.split("·")[0] == wanted
+
+
 def failures(s: Session, agent: str | None = None, run_ids: list[str] | None = None) -> dict:
     rows = _final_rows(s)
     if run_ids:
@@ -82,7 +87,7 @@ def failures(s: Session, agent: str | None = None, run_ids: list[str] | None = N
         ex_ids = {e.execution_id for e in s.scalars(select(EvaluationResult).where(EvaluationResult.benchmark_run_id.in_(run_ids)))}
         rows = [r for r in rows if r["execution_id"] in ex_ids]
     if agent:
-        rows = [r for r in rows if r["agent"] == agent]
+        rows = [r for r in rows if same_agent(r["agent"], agent)]
     failed = [r for r in rows if not r["success"]]
     agents = sorted({r["agent"] for r in rows})
     cats = sorted({r["category"] for r in rows})
@@ -167,3 +172,50 @@ def verify(s: Session, rec: ImprovementRecord, after_run_id: str, who: str) -> I
     rec.status, rec.decided_by = "verified", who
     s.flush()
     return rec
+
+
+def agreement(s: Session) -> dict:
+    """AI vs human on the same runs, per judge version (spec v2 §4.5). The human review is the reference.
+
+    Only each run's latest review counts; rejected samples have no verdict to compare; reviews written by the
+    seed script are not human judgement. A review of a run the AI could not judge (verdict needs_review, or a judge
+    that did not run) has nothing to agree with: it is counted apart. Mock runs are shown separately and never
+    decide anything."""
+    latest: dict[str, HumanReview] = {}
+    for hr in s.scalars(select(HumanReview).order_by(HumanReview.created_at)):
+        if not hr.reviewer.startswith("seed-"):
+            latest[hr.execution_id] = hr
+    groups: dict[tuple, list] = {}
+    no_verdict: dict[tuple, int] = {}
+    for eid, hr in latest.items():
+        ann, exe = s.get(Annotation, hr.annotation_id), s.get(Execution, eid)
+        if hr.decision == "reject_sample" or not ann or not exe:
+            continue
+        key = (ann.judge_version, "real" if exe.mode == "real" and exe.origin == "real" else "mock")
+        groups.setdefault(key, [])
+        if ann.verdict == "needs_review" or not annotation.reusable(ann):
+            no_verdict[key] = no_verdict.get(key, 0) + 1
+            continue
+        changed = {o["code"]: o["to"] for o in hr.overrides or []}
+        diffs = []
+        for r in ann.results or []:
+            if r.get("score") is None:
+                continue
+            human = changed.get(r["code"], r["score"])
+            if human is not None:
+                diffs.append((r.get("dimension") or r["code"], abs(human - r["score"])))
+        groups[key].append((ann.success == hr.final_success, diffs))
+    rows = []
+    for (judge_version, origin), items in sorted(groups.items()):
+        n = len(items)
+        by_dim: dict[str, list] = {}
+        for _, diffs in items:
+            for dim, d in diffs:
+                by_dim.setdefault(dim, []).append(d)
+        rate = sum(same for same, _ in items) / n if n else None
+        conclusive = origin == "real" and n >= config.AGREEMENT_MIN_SAMPLES
+        rows.append({"judge_version": judge_version, "origin": origin, "n": n,
+                     "agreement": round(rate, 4) if n else None, "no_verdict": no_verdict.get((judge_version, origin), 0),
+                     "score_diff": {k: round(sum(v) / len(v), 4) for k, v in sorted(by_dim.items())},
+                     "conclusive": conclusive, "meets_target": rate >= config.AGREEMENT_TARGET if conclusive else None})
+    return {"target": config.AGREEMENT_TARGET, "min_samples": config.AGREEMENT_MIN_SAMPLES, "rows": rows}

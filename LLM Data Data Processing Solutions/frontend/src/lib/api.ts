@@ -8,7 +8,8 @@ export const API = (process.env.NEXT_PUBLIC_API || "").replace(/\/$/, "");
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, msg: string) { super(msg); this.status = status; }
+  detail: any;
+  constructor(status: number, msg: string, detail?: any) { super(msg); this.status = status; this.detail = detail; }
 }
 
 export async function api<T = any>(path: string, opts: { method?: string; body?: any } = {}): Promise<T> {
@@ -19,14 +20,19 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
     cache: "no-store",
   });
   if (!r.ok) {
-    let msg = r.statusText;
-    try { const j = await r.json(); msg = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail ?? j); } catch {}
-    throw new ApiError(r.status, msg);
+    let msg = r.statusText, detail: any;
+    try {
+      const j = await r.json();
+      detail = j.detail ?? j;
+      msg = typeof detail === "string" ? detail : typeof detail?.message === "string" ? detail.message : JSON.stringify(detail);
+    } catch {}
+    throw new ApiError(r.status, msg, detail);
   }
   return r.json();
 }
 
-export const fileUrl = (artifactId: string) => `${API}/api/artifacts/${artifactId}/file`;
+/** `token` is only needed for hidden-test artifacts, and only hidden review hands one out. */
+export const fileUrl = (artifactId: string, token?: string) => `${API}/api/artifacts/${artifactId}/file${token ? `?token=${encodeURIComponent(token)}` : ""}`;
 
 /** Fetch on mount (and whenever `path` changes); optional polling interval in ms. */
 export function useApi<T = any>(path: string | null, poll?: number | ((d: T | undefined) => number | false)) {
@@ -115,4 +121,6 @@ export const when = (ts?: number) => (ts ? new Date(ts * 1000).toLocaleString(cu
 export const short = (id?: string) => (id ? id.replace(/^[a-z]+_/, "").slice(-8) : "");
 
 export const AGENT_COLOR: Record<string, string> = { V1: "var(--s1)", V2: "var(--s2)", V3: "var(--s3)", REAL: "var(--s7)" };
-export const agentColor = (label: string) => AGENT_COLOR[label] || "var(--ink-3)";
+/** "REAL·1a2b3c #2" → "REAL": every real build shares the family colour and order. */
+export const agentFamily = (label: string = "") => label.split(" ")[0].split("·")[0];
+export const agentColor = (label: string) => AGENT_COLOR[agentFamily(label)] || "var(--ink-3)";
