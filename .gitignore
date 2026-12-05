@@ -6,3 +6,8 @@ __pycache__/
 /data/
 .env
 *.part
+
+# local secrets & test-run scratch
+APIKEY.txt
+*.key
+_run/
