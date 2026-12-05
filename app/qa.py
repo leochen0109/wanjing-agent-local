@@ -46,7 +46,7 @@ SCRIPT_REVISION = "Script Revision"
 
 # Version of the QA rules, prompts and thresholds. Scores from different versions are never
 # compared directly: older candidates are re-scored first (spec §5.4, R5).
-QA_VERSION = "2.2.0"
+QA_VERSION = "2.2.1"
 
 DEFAULT_WEIGHTS = {
     "visual_quality": 20.0,
@@ -482,10 +482,11 @@ STATE_CONFIRM_PROMPT = """你是独立的第二位质检评委，只负责核实
 这 {n} 张图按时间顺序取自同一个分镜视频，每张图对应的时间：{stamps}。其中最后 {k_end} 张取自视频最后 1.5 秒。
 【剧本动作】{action}
 【旁白/台词】{speech}
-【第一位评委指出的问题】该镜头的结束状态与剧本/旁白直接矛盾：{claim}
+【待核实的说法】{claim}
 
-请独立判断，不要附和第一位评委：
-1. 先用一句话写出剧本要求的镜头结束状态（required_end_state）。只写剧本明确要求的，不要脑补。
+请独立判断，不要附和这个说法：
+0. 先判断这个说法是否涉及离散状态。离散状态指：灯或光源的亮/灭、物体在场/消失、门的开/关、人物进入/离开、白天/黑夜。表情、动作幅度、方向与航向、距离远近、运镜、构图、光线强弱程度都不是离散状态。如果不涉及（例如表情、动作幅度、方向、远近、运镜、构图），verdict 直接填 "not_state"，其余字段照常填写。
+1. 用一句话写出剧本要求的镜头结束状态（required_end_state）。只写剧本明确要求的，不要脑补。
 2. 再写出最后几帧里实际看到的状态（observed_end_state）。
 3. 判断 verdict：
    - "contradiction"：末态明显没有达成，或与要求直接相反（例如要求灯熄灭，最后几帧灯仍明亮发光）。
@@ -494,7 +495,7 @@ STATE_CONFIRM_PROMPT = """你是独立的第二位质检评委，只负责核实
 4. 若剧本自身对结束状态有互相冲突的要求（例如既要求“四周陷入纯粹黑暗”又要求“最后一道闪电劈开夜空”），把 script_conflict 设为 true，并在 conflict_note 里写明冲突点。
 
 只输出合法 JSON：
-{{"required_end_state": "...", "observed_end_state": "...", "verdict": "contradiction|consistent|unclear",
+{{"required_end_state": "...", "observed_end_state": "...", "verdict": "contradiction|consistent|unclear|not_state",
   "problem_frames": [出现问题的图序号], "script_conflict": true或false, "conflict_note": "...",
   "evidence": "引用具体第几帧看到了什么"}}"""
 
@@ -502,9 +503,10 @@ STATE_PERSIST_PROMPT = """你是独立的第二位质检评委，只负责核实
 这 {n} 张图按时间顺序、均匀取自同一个分镜视频的全程，每张图对应的时间：{stamps}。
 【剧本动作】{action}
 【旁白/台词】{speech}
-【第一位评委指出的问题】镜头里某个应当持续保持的状态没有保持（或出现了不该出现的状态）：{claim}
+【待核实的说法】镜头里某个应当持续保持的状态没有保持（或出现了不该出现的状态）：{claim}
 
-请独立判断，不要附和第一位评委：
+请独立判断，不要附和这个说法：
+0. 先判断这个说法是否涉及离散状态。离散状态指：灯或光源的亮/灭、物体在场/消失、门的开/关、人物进入/离开、白天/黑夜。表情、动作幅度、方向与航向、距离远近、运镜、构图、光线强弱程度都不是离散状态。如果不涉及，verdict 直接填 "not_state"，其余字段照常填写。
 1. 用一句话写出剧本要求在整个镜头中保持的状态（required_state）。只写剧本明确要求的，不要脑补。
 2. 逐张检查，列出违反这个要求的图序号（problem_frames）以及对应时间段（problem_span，例如 "0.2s–2.0s"）。
 3. 判断 verdict：
@@ -514,7 +516,7 @@ STATE_PERSIST_PROMPT = """你是独立的第二位质检评委，只负责核实
 4. 若剧本自身前后要求互相冲突，把 script_conflict 设为 true，并在 conflict_note 写明。
 
 只输出合法 JSON：
-{{"required_state": "...", "observed_state": "...", "verdict": "contradiction|consistent|unclear",
+{{"required_state": "...", "observed_state": "...", "verdict": "contradiction|consistent|unclear|not_state",
   "problem_frames": [出现问题的图序号], "problem_span": "...", "script_conflict": true或false,
   "conflict_note": "...", "evidence": "引用具体第几帧看到了什么"}}"""
 
@@ -593,7 +595,7 @@ def confirm_state_contradiction(pid: str | None, shot: dict, video_path: str | P
             "model": s.get("vl_model", "qwen3-vl-plus"), "shot_id": shot.get("id"), "final_status": "succeeded",
         })
     verdict = str(res.get("verdict") or "unclear").strip().lower()
-    res["verdict"] = verdict if verdict in ("contradiction", "consistent", "unclear") else "unclear"
+    res["verdict"] = verdict if verdict in ("contradiction", "consistent", "unclear", "not_state") else "unclear"
     res["script_conflict"] = bool(res.get("script_conflict"))
     pf = []
     for x in res.get("problem_frames") or []:
@@ -717,6 +719,7 @@ VIDEO_QA_PROMPT = """你是严格的电影成片分镜质检评委（Multi-Frame
    - 如果剧本动作或旁白明确描述了状态转变——例如：**“光束旋转后骤然熄灭、四周陷入纯粹黑暗 / 爷爷的灯塔熄了”**、**“划燃火柴点燃煤油灯亮起暖光”**、**“红日跃出后画面缓慢渐暗至黑场”**、**“推门冲入暴雨”**：
      你必须检查**末尾帧（图{n_frames}）是否真正完成了目标末态**！
      例如：若旁白说“灯塔熄了/光束骤然熄灭”，但图{n_frames}（末尾帧）里灯塔顶端依然射出明亮光束或灯室依然通明，属于**直接语义矛盾**，必须将 `state_contradiction` 设为 `true`，并将 `semantic_consistency` 打 `<= 30` 分！
+   - `state_contradiction` 只用于离散状态。离散状态指：灯或光源的亮/灭、物体在场/消失、门的开/关、人物进入/离开、白天/黑夜。表情、动作幅度、方向与航向、距离远近、运镜、构图、光线强弱程度都不是离散状态。非离散状态的问题（例如表情不对、船的方向偏了、离得不够远、光束没有照到远处）不要标 state_contradiction，在 prompt_adherence / semantic_consistency 中扣分即可。
 2. **画面质量（visual_quality）**：清晰度、光影质感、构图美感、是否存在肢体/手指畸形、五官崩坏、乱码文字或异常伪影。
 3. **提示词遵循度（prompt_adherence）**：主体动作、情绪神态（如流泪微笑、痛苦捂胸滑倒、咬牙推透镜、船身急转避礁）、景别角度是否真正拍出来了，还是人物站着不动/动作缺失。
 4. **角色与道具一致性（character_consistency）**：对照后面的设定参考图检查角色脸部年龄、发型、标志性服装（如小禾明黄雨衣、陈伯深蓝水手外套）、场景与道具（红色小渔船、老式煤油灯）是否一致。（若无参考图则填 null）
@@ -926,7 +929,11 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
             raise
         except Exception as e:  # noqa: BLE001
             confirm = {"verdict": "unclear", "evidence": f"复核失败: {e}", "evaluated": False}
-        if confirm["verdict"] != "contradiction":
+        if confirm["verdict"] == "not_state":
+            # the flag was used for an ordinary shortfall (expression, heading, distance): scores carry it
+            state_contradiction = False
+            issues.append("第二评委认为所指问题不属于离散状态矛盾，按普通扣分处理")
+        elif confirm["verdict"] != "contradiction":
             state_contradiction = False
             review_reasons.append("两位评委对首尾状态是否矛盾意见不一致（复核结论：%s）" % confirm["verdict"])
         if confirm.get("script_conflict"):
@@ -954,6 +961,12 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
                 raise
             except Exception as e:  # noqa: BLE001
                 timing_res = {"applicable": True, "evaluated": False, "reason": f"时序检查失败: {e}"}
+    # A measurement beats a reading of a few frames: if the light-source brightness shows the change
+    # happened and held to the end, a judge's "end state not reached" goes to a person instead.
+    if (state_contradiction and confirm and confirm.get("scope") == "end" and timing_res
+            and timing_res.get("t_state") is not None and timing_res.get("kind") == "off"):
+        state_contradiction = False
+        review_reasons.append(f"评委认为末态未达成，但亮度测量显示光源在 {timing_res['t_state']:.2f}s 后已熄灭并保持到结尾，需人工确认")
     severe_defect = bool(vlm_res.get("severe_defect", False))
     hard_fail = state_contradiction or severe_defect or len(unexpected_blacks) >= 2 or lip_failed or timing_failed
     hard_reasons = []

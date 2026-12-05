@@ -266,3 +266,29 @@ def test_review_api(tmp_path):
     assert c.post(f"/api/projects/{pid}/shots/S99/review", json={"decision": "pass", "reason": "x"}).status_code == 404
     r = c.post(f"/api/projects/{pid}/shots/S10/review", json={"decision": "pass", "attempt": 1, "reason": "可接受", "reviewer": "Leo"})
     assert r.status_code == 200 and r.json()["record"]["status_after"] == qa.HUMAN_PASSED
+
+
+def test_not_a_state_issue_is_scored_not_hard_failed(monkeypatch, tmp_path):
+    first = {"visual_quality": 90, "prompt_adherence": 70, "semantic_consistency": 60, "temporal_consistency": 90,
+             "state_contradiction": True, "contradiction_scope": "end", "contradiction_claim": "船的航向偏了",
+             "severe_defect": False, "issues": []}
+    monkeypatch.setattr(qa.llm, "vision_json",
+                        lambda p, i: {"verdict": "not_state"} if "第二位质检评委" in p else dict(first))
+    r = qa.evaluate_shot_video(None, {}, {"id": "S03", "action": "渔船冲向暗礁", "duration": 4}, _clip(tmp_path), check_audio=False)
+    assert r["hard_fail"] is False and r["needs_review"] is False and r["state_confirmation"]["verdict"] == "not_state"
+
+
+def test_brightness_measurement_overrides_end_state_judge(tmp_path, monkeypatch):
+    pid = _timing_project(tmp_path, monkeypatch)
+    with store.edit(pid) as px:
+        px["shots"][0]["narr_delay"] = 3.6                      # timing already repaired
+    first = {"visual_quality": 90, "prompt_adherence": 90, "semantic_consistency": 30, "temporal_consistency": 90,
+             "state_contradiction": True, "contradiction_scope": "end", "contradiction_claim": "末帧灯仍亮",
+             "severe_defect": False, "issues": []}
+    monkeypatch.setattr(qa.llm, "vision_json",
+                        lambda p, i: {"verdict": "contradiction"} if "第二位质检评委" in p else dict(first))
+    shot = store.get(pid)["shots"][0]
+    r = qa.evaluate_shot_video(pid, store.get(pid), shot, store.abspath(pid, shot["video"]), check_audio=True)
+    assert r["narration_timing"]["verdict"] == "consistent"
+    assert r["hard_fail"] is False and r["needs_review"] is True
+    assert any("亮度测量" in x for x in r["review_reasons"])
