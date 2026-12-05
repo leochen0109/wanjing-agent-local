@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import base64
 import json
-import re
 import time
 from pathlib import Path
 from typing import Any
@@ -402,6 +401,166 @@ def evaluate_audio_omni(pid: str | None, audio_source: str | Path, *, expected_s
     return {"evaluated": False, "score": None, "issues": ["Omni 音频评委暂不可用"], "lip_sync": "Not Evaluated"}
 
 
+# ====================================================================== V2 status mapping
+def v2_status_for(q: dict | None, *, budget_stopped: bool = False) -> str:
+    """One place that turns a QA result into a V2 status (spec §9.3).
+
+    A result the judges disagree on (``needs_review``) is never shown as passed or failed:
+    it goes to a human. Hard failures confirmed by a second look stay Failed."""
+    q = q or {}
+    if q.get("needs_review") and not q.get("hard_fail"):
+        return "Manual Review"
+    if q.get("passed"):
+        return "QA Passed"
+    if budget_stopped or (not q.get("hard_fail") and float(q.get("total_score") or 0) >= 65):
+        return "Manual Review"
+    return "Failed"
+
+
+# ====================================================================== second look at a claimed contradiction
+STATE_CONFIRM_PROMPT = """你是独立的第二位质检评委，只负责核实一个具体问题。
+这 {n} 张图按时间顺序取自同一个分镜视频，最后 3 张取自视频最后 1.5 秒。
+【剧本动作】{action}
+【旁白/台词】{speech}
+【第一位评委的结论】该镜头存在“画面末态与剧本/旁白直接矛盾”：{claim}
+
+请独立判断，不要附和第一位评委：
+1. 先用一句话写出剧本要求的镜头结束状态（required_end_state）。只写剧本明确要求的，不要脑补。
+2. 再写出最后几帧里实际看到的状态（observed_end_state）。
+3. 判断 verdict：
+   - "contradiction"：末态明显没有达成，或与要求直接相反（例如要求灯熄灭，最后几帧灯仍明亮发光）。
+   - "consistent"：末态基本达成，或只是程度、构图、速度上的小偏差（这类不算直接矛盾）。
+   - "unclear"：画面无法判断（太暗、太糊、主体不可见）。
+4. 若剧本自身对结束状态有互相冲突的要求（例如既要求“四周陷入纯粹黑暗”又要求“最后一道闪电劈开夜空”），把 script_conflict 设为 true，并在 conflict_note 里写明冲突点。
+
+只输出合法 JSON：
+{{"required_end_state": "...", "observed_end_state": "...", "verdict": "contradiction|consistent|unclear",
+  "script_conflict": true或false, "conflict_note": "...", "evidence": "引用具体第几帧看到了什么"}}"""
+
+
+def confirm_state_contradiction(pid: str | None, shot: dict, video_path: str | Path, claim: str,
+                                frames_dir: Path) -> dict:
+    """Independent second look (8 frames, end-weighted) before a state contradiction may hard-fail a shot."""
+    s = settings.load()
+    vpath = Path(video_path)
+    dur = media.probe(vpath)["duration"] or 4.0
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    stamps = [0.15, dur * 0.25, dur * 0.45, dur * 0.65, dur * 0.8, max(0.2, dur - 1.4), max(0.2, dur - 0.75), max(0.2, dur - 0.12)]
+    frames: list[Path] = []
+    for i, t in enumerate(stamps):
+        fp = frames_dir / f"confirm_{i:02d}_{int(t * 100):04d}.jpg"
+        try:
+            media.extract_frame(vpath, fp, at=t, last=False)
+            if fp.exists() and fp.stat().st_size > 0:
+                frames.append(fp)
+        except Exception:
+            continue
+    if len(frames) < 3:
+        return {"verdict": "unclear", "evidence": "无法抽取足够的末段帧", "evaluated": False}
+    speech = " / ".join(x for x in ((shot.get("narration") or "").strip(), (shot.get("dialogue") or "").strip()) if x) or "无"
+    if pid:
+        check_budget(pid, UNIT_COST_CNY["vlm_qa"], s)
+    res = llm.vision_json(STATE_CONFIRM_PROMPT.format(n=len(frames), action=shot.get("action", ""), speech=speech,
+                                                      claim=claim or "末态未达成"), frames)
+    if pid:
+        record_cost_and_call(pid, UNIT_COST_CNY["vlm_qa"], {
+            "ts": round(time.time(), 3), "request_type": "vlm_qa_confirm",
+            "model": s.get("vl_model", "qwen3-vl-plus"), "shot_id": shot.get("id"), "final_status": "succeeded",
+        })
+    verdict = str(res.get("verdict") or "unclear").strip().lower()
+    res["verdict"] = verdict if verdict in ("contradiction", "consistent", "unclear") else "unclear"
+    res["script_conflict"] = bool(res.get("script_conflict"))
+    res["evaluated"] = True
+    res["frames"] = [str(f) for f in frames]
+    return res
+
+
+# ====================================================================== lip-sync (two omni judges must agree)
+LIPSYNC_PROMPT = ('这段视频里的角色应当说出台词：「{text}」。请同时看画面、听声音，判断说话角色的口型。只输出合法 JSON：'
+                  '{{"speaker_visible": true或false, "mouth_moves_while_speaking": true或false, '
+                  '"lip_sync": "good|poor|no_mouth_motion|not_visible", "evidence": "具体看到/听到了什么"}}')
+
+
+def _omni_video_json(key: str, base: str, model: str, b64_video: str, prompt: str) -> dict:
+    payload = {"model": model, "stream": True, "messages": [{"role": "user", "content": [
+        {"type": "video_url", "video_url": {"url": f"data:;base64,{b64_video}"}},
+        {"type": "text", "text": prompt}]}]}
+    r = requests.post(f"{base}/chat/completions", headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                      json=payload, timeout=150, stream=True)
+    if r.status_code != 200:
+        raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
+    chunks = []
+    for line in r.iter_lines(decode_unicode=True):
+        if not line or not line.startswith("data:"):
+            continue
+        d = line[5:].strip()
+        if d == "[DONE]":
+            break
+        try:
+            delta = ((json.loads(d).get("choices") or [{}])[0].get("delta") or {}).get("content")
+            if delta:
+                chunks.append(delta)
+        except Exception:
+            pass
+    return llm.parse_json("".join(chunks))
+
+
+def evaluate_lipsync(pid: str | None, video_path: str | Path, text: str) -> dict:
+    """Lip-sync check for shots whose voice drives the video (Wan driving_audio).
+
+    Two omni models watch the clip with its audio. One model alone is not trusted (in testing,
+    two models gave opposite answers on the same clip), so:
+      both say the mouth moves in sync    -> "Pass"
+      both say no mouth motion / poor     -> "Fail"
+      they disagree, or one is unusable   -> "Manual Review"
+      no key / no model reachable         -> "Not Evaluated"
+    """
+    s = settings.load()
+    key = settings.llm_key(s)
+    if not key:
+        return {"lip_sync": "Not Evaluated", "reason": "未配置密钥"}
+    src = Path(video_path)
+    small = src.parent / f"_lip_{src.stem}.mp4"
+    try:
+        media.run(["-i", src, "-vf", "scale=-2:360", "-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
+                   "-c:a", "aac", "-b:a", "64k", "-t", "20", small])
+        b64 = base64.b64encode(small.read_bytes()).decode()
+    except Exception as e:
+        return {"lip_sync": "Not Evaluated", "reason": f"压缩视频失败: {e}"}
+    finally:
+        try:
+            small.unlink(missing_ok=True)
+        except Exception:
+            pass
+    models = list(dict.fromkeys([s.get("omni_model", "qwen3.5-omni-plus"), *(s.get("lipsync_judges") or ["qwen3.8-omni-flash"])]))[:2]
+    base = settings.llm_base(s)
+    votes: list[dict] = []
+    for m in models:
+        if pid:
+            check_budget(pid, UNIT_COST_CNY["omni_qa"], s)
+        try:
+            res = _omni_video_json(key, base, m, b64, LIPSYNC_PROMPT.format(text=text))
+            res["model"] = m
+            votes.append(res)
+            if pid:
+                record_cost_and_call(pid, UNIT_COST_CNY["omni_qa"], {
+                    "ts": round(time.time(), 3), "request_type": "omni_lipsync_qa", "model": m, "final_status": "succeeded"})
+        except Exception as e:  # noqa: BLE001
+            votes.append({"model": m, "error": str(e)[:200]})
+    labels = [str(v.get("lip_sync") or "").lower() for v in votes if "error" not in v]
+    if not labels:
+        return {"lip_sync": "Not Evaluated", "reason": "口型评委不可用", "votes": votes}
+    good = [lb == "good" for lb in labels]
+    bad = [lb in ("poor", "no_mouth_motion") for lb in labels]
+    if len(labels) == 2 and all(good):
+        verdict = "Pass"
+    elif len(labels) == 2 and all(bad):
+        verdict = "Fail"
+    else:
+        verdict = "Manual Review"
+    return {"lip_sync": verdict, "votes": votes, "method": "two_omni_judges_video_with_audio"}
+
+
 # ====================================================================== full 7-dim video QA
 VIDEO_QA_PROMPT = """你是严格的电影成片分镜质检评委（Multi-Frame Video QA Judge）。
 输入图像说明：
@@ -598,12 +757,45 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
         av_score = None
         not_evaluated.append("audio_visual_consistency")
 
+    # Lip-sync: only for shots whose own voice track drives the video (the task requires mouth motion)
+    lip: dict[str, Any] = {"lip_sync": "N/A"}
+    lip_failed = False
+    review_reasons: list[str] = []
+    if dlg_text and shot.get("video_has_voice") and glitches["has_audio"] and check_audio:
+        lip = evaluate_lipsync(pid, vpath, dlg_text)
+        audio_detail = {**audio_detail, "lip_sync": lip["lip_sync"], "lip_sync_votes": lip.get("votes")}
+        if lip["lip_sync"] == "Fail":
+            lip_failed = True
+            av_score = min(av_score if av_score is not None else 100.0, 40.0)
+            issues.append("两位口型评委一致认为：说话时角色口型没有动或明显不同步")
+        elif lip["lip_sync"] == "Manual Review":
+            review_reasons.append("口型评委意见不一致，需人工确认口型同步")
+        if lip["lip_sync"] in ("Pass", "Fail", "Manual Review"):
+            not_evaluated = [x for x in not_evaluated if x != "lip_sync"]
+
     state_contradiction = bool(vlm_res.get("state_contradiction", False))
-    severe_defect = bool(vlm_res.get("severe_defect", False))
-    hard_fail = state_contradiction or severe_defect or len(unexpected_blacks) >= 2
-    hard_reasons = []
+    confirm: dict | None = None
     if state_contradiction:
-        hard_reasons.append("画面首尾状态与旁白/剧本事件发生直接矛盾（state_contradiction）")
+        # Never hard-fail on one judge's reading of 4 frames: a second, independent look decides
+        try:
+            confirm = confirm_state_contradiction(pid, shot, vpath, str(vlm_res.get("frame_progression") or ""),
+                                                  frames_dir / "confirm")
+        except BudgetExceededError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            confirm = {"verdict": "unclear", "evidence": f"复核失败: {e}", "evaluated": False}
+        if confirm["verdict"] != "contradiction":
+            state_contradiction = False
+            review_reasons.append("两位评委对首尾状态是否矛盾意见不一致（复核结论：%s）" % confirm["verdict"])
+        if confirm.get("script_conflict"):
+            issues.append(f"剧本自身对结束状态的要求互相冲突：{confirm.get('conflict_note', '')}")
+    severe_defect = bool(vlm_res.get("severe_defect", False))
+    hard_fail = state_contradiction or severe_defect or len(unexpected_blacks) >= 2 or lip_failed
+    hard_reasons = []
+    if lip_failed:
+        hard_reasons.append("口型驱动镜头说话时口型不动或明显不同步（两位评委一致）")
+    if state_contradiction:
+        hard_reasons.append("画面首尾状态与旁白/剧本事件发生直接矛盾（state_contradiction，经第二评委复核确认）")
     if severe_defect:
         hard_reasons.append("存在严重视觉崩坏或穿帮（severe_defect）")
     if len(unexpected_blacks) >= 2:
@@ -625,6 +817,11 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
         "stage": "video",
         "score": max(1, min(10, round(scored["total_score"] / 10))),
         "state_contradiction": state_contradiction,
+        "state_confirmation": confirm,
+        "script_conflict": bool(confirm and confirm.get("script_conflict")),
+        "lip_sync": lip.get("lip_sync"),
+        "needs_review": bool(review_reasons),
+        "review_reasons": review_reasons,
         "severe_defect": severe_defect,
         "hard_fail_reasons": hard_reasons,
         "file_check": {"passed": True, **file_info},
@@ -652,6 +849,8 @@ REWRITE_SYS = """你是「万镜」AI 视频团队的高级修复导演（Diagno
    - 当且仅当该镜头**没有画内角色口型台词（dialogue 为空）**，且剧情存在强烈的首尾状态翻转（例如：**灯塔光束旋转后骤然熄灭陷入黑暗**、**红日升起后渐暗至黑场**），而普通图生视频未能完成末态切换时，将 `use_end_frame` 设为 `true`，并给出详细的 `end_image_prompt`（100字中文，保持与首帧完全相同的机位角度与建筑主体结构，但呈现目标结束状态，如灯塔顶灯室完全熄灭漆黑无光束、仅闪电映出悬崖海浪轮廓）！
    - 若镜头有角色对白（需要口型驱动 `driving_audio`），`use_end_frame` 必须为 `false`。
 5. 补充针对性的 `negative_prompt`（不超过80字，针对畸形手指、错误光源、多余人物、文字水印等）。
+6. **剧本自相矛盾时修剧本（`revised_action`）**：若质检指出“剧本自身对结束状态的要求互相冲突”（例如既要求“四周陷入纯粹黑暗”又要求“最后一道闪电劈开夜空”），不要再让模型去同时满足两者。给出 `revised_action`：保留旁白含义，把冲突事件移到镜头前半段，并明确“最后 1.5 秒保持XX状态不变”；同时在 `revision_reason` 写明改了什么、为什么。没有冲突时这两项填空字符串。
+7. **参考图与目标状态相反时排除它（`exclude_refs`）**：若某个场景/道具锚点的参考图本身呈现与本镜头要求相反的状态（例如参考图里灯塔亮着，而本镜头要求灯塔漆黑无光），模型会被参考图拉回错误状态。把这些锚点名称放进 `exclude_refs`，并在 image_prompt 里用文字写清正确状态。没有则填 []。
 
 只输出合法 JSON：
 {
@@ -661,7 +860,10 @@ REWRITE_SYS = """你是「万镜」AI 视频团队的高级修复导演（Diagno
   "video_prompt": "重写后的中文视频动态提示词",
   "use_end_frame": true或false,
   "end_image_prompt": "当use_end_frame为true时填写末帧画面提示词，否则填空字符串",
-  "negative_prompt": "针对性负向提示词"
+  "negative_prompt": "针对性负向提示词",
+  "revised_action": "仅当剧本自相矛盾时填写，否则空字符串",
+  "revision_reason": "仅当填写 revised_action 时说明原因",
+  "exclude_refs": ["参考图状态与本镜头要求相反的锚点名称"]
 }"""
 
 
@@ -694,6 +896,9 @@ def diagnose_and_rewrite(pid: str | None, project: dict, shot: dict, qa_result: 
         },
         "anchors": anchors,
         "qa_failure": {
+            "script_conflict": qa_result.get("script_conflict"),
+            "state_confirmation": {k: (qa_result.get("state_confirmation") or {}).get(k)
+                                   for k in ("required_end_state", "observed_end_state", "verdict", "conflict_note")},
             "total_score": qa_result.get("total_score"),
             "dimensions": qa_result.get("dimensions"),
             "state_contradiction": qa_result.get("state_contradiction"),
@@ -742,6 +947,14 @@ def diagnose_and_rewrite(pid: str | None, project: dict, shot: dict, qa_result: 
 
     plan["image_prompt"] = new_img_p
     plan["video_prompt"] = new_vid_p
+    plan["exclude_refs"] = [str(x) for x in (plan.get("exclude_refs") or []) if str(x).strip()]
+    if not qa_result.get("script_conflict"):
+        plan["revised_action"] = ""          # only repair the script when a judge found it self-contradictory
+    plan["revised_action"] = str(plan.get("revised_action") or "").strip()
+    plan["revision_reason"] = str(plan.get("revision_reason") or "").strip()
+    # A first+last-frame attempt that still failed its end state goes to the dedicated kf2v model next
+    plan["video_mode"] = "kf2v" if (plan.get("use_end_frame") and qa_result.get("state_contradiction")
+                                    and (shot.get("_last_mode") == "i2v_flf")) else "i2v"
     plan.setdefault("rerender_keyframe", True)
     plan.setdefault("negative_prompt", "")
     return plan
@@ -764,7 +977,8 @@ def pick_best_attempt(attempts: list[dict], project_dir: Path | None = None) -> 
         q = item.get("qa") or {}
         not_hard = 0 if q.get("hard_fail", False) else 1
         passed = 1 if q.get("passed", False) else 0
+        clean = 0 if q.get("needs_review") else 1
         score = float(q.get("total_score", 0.0))
-        return (not_hard, passed, score, -int(item.get("attempt", 0)))
+        return (not_hard, passed, clean, score, -int(item.get("attempt", 0)))
 
     return max(valid, key=rank_key)

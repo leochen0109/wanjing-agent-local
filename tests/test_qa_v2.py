@@ -2,12 +2,11 @@
 DashScope payloads, 7-dimension QA scoring/hard-fail/N/A normalization, best-candidate
 selection, diagnostic prompt mutation, and CNY budget circuit breaker."""
 import json
-from pathlib import Path
 from PIL import Image
 import pytest
 import requests
 
-from app import media, pipeline, qa, settings, store
+from app import media, qa, store
 from app.providers import dashscope as ds
 
 
