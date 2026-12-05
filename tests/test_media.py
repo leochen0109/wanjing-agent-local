@@ -36,3 +36,17 @@ def test_pad_audio(tmp_path):
 
 def test_srt_time():
     assert media.srt_time(3723.456) == "01:02:03,456"
+
+
+def test_xfade_chain_keeps_full_video_length(tmp_path):
+    """Regression: a clip requested 0.04 s longer than its source used to end the xfade chain early,
+    leaving a frozen picture under a full-length audio track."""
+    size = media.frame_size("16:9", 360)
+    img = media.placeholder_image(tmp_path / "r.jpg", "R", "x", size)
+    src = media.animatic(img, tmp_path / "r.mp4", 4.0, size, "push")
+    req = [5.0, 4.04, 4.0, 4.04, 5.0]
+    clips = [media.build_clip(video=src, out=tmp_path / f"c{i}.mp4", size=size, duration=d) for i, d in enumerate(req)]
+    out, starts = media.concat_xfade(clips, req, ["", "切", "叠化", "切", "淡出"], tmp_path / "final.mp4")
+    v, a = media.stream_duration(out, "v"), media.stream_duration(out, "a")
+    assert abs(v - a) < 0.2 and v > 19.5
+    assert not (tmp_path / "final.xfade_error.txt").exists()

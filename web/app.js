@@ -46,6 +46,22 @@ function pickFiles(accept, multiple = true) {
     inp.onchange = () => res([...inp.files]); inp.click();
   });
 }
+// minimal, safe markdown for agent replies: **bold**, `code`, # headings, - / 1. lists
+function md(text) {
+  const inline = t => esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>');
+  const out = []; let list = null;
+  for (const raw of String(text || '').split('\n')) {
+    const line = raw.trimEnd();
+    const li = line.match(/^\s*(?:[-*•]|\d+[.)])\s+(.*)$/);
+    if (li) { if (!list) { list = []; } list.push(`<li>${inline(li[1])}</li>`); continue; }
+    if (list) { out.push(`<ul>${list.join('')}</ul>`); list = null; }
+    const h = line.match(/^#{1,4}\s+(.*)$/);
+    if (h) out.push(`<div class="mdh">${inline(h[1])}</div>`);
+    else if (line.trim()) out.push(`<p>${inline(line)}</p>`);
+  }
+  if (list) out.push(`<ul>${list.join('')}</ul>`);
+  return out.join('');
+}
 function ago(ts) { const d = (Date.now() / 1000 - ts); if (d < 60) return '刚刚'; if (d < 3600) return Math.floor(d / 60) + ' 分钟前'; if (d < 86400) return Math.floor(d / 3600) + ' 小时前'; return new Date(ts * 1000).toLocaleDateString(); }
 
 // ============================================================ router
@@ -318,7 +334,7 @@ function renderChat() {
       return `<div class="msg user"><div><div class="who" style="text-align:right">${[sk ? '/' + esc(sk.name) : '', e.mode && e.mode !== 'create' ? MODES.find(m => m[0] === e.mode)[1] : ''].filter(Boolean).join(' · ')}</div>
         <div class="bubble">${esc(e.text)}${(e.attachments || []).map(a => a.kind === 'image' ? `<br><img src="${F(a.path)}" style="max-height:90px;border-radius:8px;margin-top:6px">` : `<br>📎 ${esc(a.name)}`).join('')}</div></div></div>`;
     }
-    if (e.role === 'assistant') return `<div class="msg assistant"><div><div class="who">万镜 Agent</div><div class="bubble ${e.error ? 'err' : ''}">${esc(e.text)}</div></div></div>`;
+    if (e.role === 'assistant') return `<div class="msg assistant"><div><div class="who">万镜 Agent</div><div class="bubble md ${e.error ? 'err' : ''}">${md(e.text)}</div></div></div>`;
     const pr = e.progress; const pct = pr && pr.total ? Math.round(pr.done / pr.total * 100) : 0;
     const el = e.elapsed !== undefined ? `${e.elapsed}s` : (e.status === 'running' ? `${Math.round(Date.now() / 1000 - e.started)}s` : '');
     return `<div class="tool"><div class="h"><span class="st ${e.status}">${TOOL_ICON[e.status] || ''}</span><b>${esc(e.label)}</b><span class="el">${el}</span></div>
@@ -339,7 +355,7 @@ function renderChat() {
 }
 
 // ------------------------------------------------------------ panel
-const TABS = [['script', '剧本'], ['anchors', '主体'], ['storyboard', '故事板'], ['film', '成片'], ['psettings', '项目设置']];
+const TABS = [['script', '剧本'], ['anchors', '主体'], ['storyboard', '故事板'], ['film', '成片'], ['assets', '素材'], ['psettings', '项目设置']];
 function renderTabs() {
   const p = S.proj;
   const n = { anchors: p.anchors.length, storyboard: p.shots.length };
@@ -359,10 +375,55 @@ function renderPanel(force) {
   if (!force && editing()) return;
   S.panelSig = sig;
   const body = $('#pbody'); const st = body.scrollTop;
-  body.innerHTML = ({ script: scriptHTML, anchors: anchorsHTML, storyboard: boardHTML, film: filmHTML, psettings: psettingsHTML }[S.tab] || scriptHTML)();
+  body.innerHTML = stagesHTML() + ({ script: scriptHTML, anchors: anchorsHTML, storyboard: boardHTML, film: filmHTML, assets: assetsHTML, psettings: psettingsHTML }[S.tab] || scriptHTML)();
   body.scrollTop = st;
 }
 const disabled = () => S.proj.running ? 'disabled' : '';
+
+// ---- live production stage tracker
+function stagesHTML() {
+  const p = S.proj, sh = p.shots, an = p.anchors;
+  const cnt = (arr, f) => arr.filter(f).length;
+  const run = (arr, k) => arr.some(x => (x.status || {})[k] === 'running');
+  const fail = (arr, k) => arr.filter(x => (x.status || {})[k] === 'failed').length;
+  const voiced = sh.filter(s => s.dialogue || s.narration);
+  const st = [
+    ['剧本', p.script ? 1 : 0, 1, false, 0],
+    ['主体', cnt(an, a => a.image), an.length, run(an, 'image'), fail(an, 'image')],
+    ['分镜', sh.length ? 1 : 0, 1, false, 0],
+    ['首帧', cnt(sh, s => s.keyframe), sh.length, run(sh, 'keyframe'), fail(sh, 'keyframe')],
+    ['配音', cnt(voiced, s => s.audio || s.narr_audio), voiced.length, false, 0],
+    ['视频', cnt(sh, s => s.video_real), sh.length, run(sh, 'video'), fail(sh, 'video')],
+    ['成片', p.output && p.output.video && !p.output.stale ? 1 : 0, 1, false, 0],
+  ];
+  const cur = p.chat.slice().reverse().find(e => e.role === 'tool' && e.status === 'running');
+  return `<div class="stages">${st.map(([n, d, t, r, f]) => {
+    const cls = r ? 'run' : (t && d >= t ? 'ok' : d ? 'part' : '');
+    return `<div class="stg ${cls}"><b>${n}</b><span>${t > 1 || n === '首帧' || n === '视频' || n === '主体' || n === '配音' ? `${d}/${t}` : (d ? '✓' : '—')}</span>${f ? `<em>${f} 失败</em>` : ''}</div>`;
+  }).join('<i class="arr">›</i>')}</div>
+  ${cur ? `<div class="nowbar"><span class="st running"></span>${esc(cur.label)}${cur.progress ? ` · ${esc(cur.progress.label)} ${cur.progress.done}/${cur.progress.total}` : ''}<span class="stat" style="margin-left:auto">${Math.round(Date.now() / 1000 - cur.started)}s</span></div>` : ''}`;
+}
+
+// ---- every generated asset, previewable + downloadable
+function assetsHTML() {
+  const p = S.proj; const rows = [];
+  p.anchors.forEach(a => (a.history || (a.image ? [a.image] : [])).forEach((h, i) => rows.push({ kind: 'image', grp: '主体设定图', name: `${a.name}${i ? ' v' + (i + 1) : ''}`, path: h })));
+  p.shots.forEach(s => {
+    (s.history || (s.keyframe ? [s.keyframe] : [])).forEach((h, i) => rows.push({ kind: 'image', grp: '分镜首帧', name: `${s.id}${i ? ' v' + (i + 1) : ''}`, path: h }));
+    (s.history_video || (s.video ? [s.video] : [])).forEach((h, i) => rows.push({ kind: 'video', grp: '镜头视频', name: `${s.id}${i ? ' v' + (i + 1) : ''}${s.video === h ? (s.video_real ? ' · AI' : ' · 动态分镜') : ''}`, path: h }));
+    if (s.audio) rows.push({ kind: 'audio', grp: '配音', name: `${s.id} 台词 · ${s.speaker || ''}`, path: s.audio });
+    if (s.narr_audio) rows.push({ kind: 'audio', grp: '配音', name: `${s.id} 旁白`, path: s.narr_audio });
+  });
+  (p.quick || []).forEach(q => rows.push({ kind: q.kind, grp: '快速生成', name: q.prompt.slice(0, 20), path: q.path }));
+  const o = p.output || {};
+  if (o.video) rows.push({ kind: 'video', grp: '成片', name: `成片 ${o.duration}s ${o.resolution || ''}`, path: o.video });
+  if (o.srt) rows.push({ kind: 'file', grp: '成片', name: '字幕 SRT', path: o.srt });
+  if (!rows.length) return `<div class="empty"><b>还没有素材</b>生成的设定图、首帧、配音、视频和成片都会出现在这里。</div>`;
+  const groups = [...new Set(rows.map(r => r.grp))];
+  return groups.map(g => { const rs = rows.filter(r => r.grp === g); return `<h4 class="agh">${g} · ${rs.length}</h4><div class="assetgrid">${rs.map(r => `<div class="asset">
+    ${r.kind === 'image' ? `<img src="${F(r.path)}" data-zoom="${F(r.path)}" loading="lazy">` : r.kind === 'video' ? `<video src="${F(r.path)}" controls preload="metadata"></video>` : r.kind === 'audio' ? `<audio src="${F(r.path)}" controls preload="none"></audio>` : '<div class="ph">📄</div>'}
+    <div class="an"><span>${esc(r.name)}</span><a class="btn sm" href="${F(r.path)}" download>⬇</a></div></div>`).join('')}</div>`; }).join('');
+}
 
 // ---- script
 function scriptHTML() {
@@ -441,8 +502,9 @@ function boardHTML() {
     const media = s.video ? `<video src="${F(s.video)}" ${s.keyframe ? `poster="${F(s.keyframe)}"` : ''} controls preload="none"></video>`
       : s.keyframe ? `<img src="${F(s.keyframe)}" data-zoom="${F(s.keyframe)}" style="cursor:zoom-in">`
       : `<div class="ph">${st.keyframe === 'running' ? '首帧生成中…' : '尚未生成画面'}</div>`;
+    const busy = st.keyframe === 'running' ? '首帧生成中' : st.video === 'running' ? '视频生成中' : '';
     const chip = (a, field, on) => `<button class="achip ${on ? 'on' : ''}" data-chip="${field}" data-sid="${s.id}" data-name="${esc(a.name)}">${esc(a.name)}</button>`;
-    return `<div class="scard"><div class="media ${vert ? 'v' : ''}">${media}<span class="sid">${s.id}</span>
+    return `<div class="scard"><div class="media ${vert ? 'v' : ''}">${media}${busy ? `<div class="busy"><span class="st running"></span>${busy}…</div>` : ''}<span class="sid">${s.id}</span>
         <span class="bad">${stTag(st, 'keyframe', s.errors)}${stTag(st, 'video', s.errors)}${s.video ? (s.video_real ? '<span class="tag ok">AI 视频</span>' : '<span class="tag">动态分镜</span>') : ''}</span></div>
       <div class="bd">
         <div class="r">${sel(SHOT_SIZES, s.shot_size, `data-sf="shot_size" data-sid="${s.id}"`)}${sel(ANGLES, s.angle, `data-sf="angle" data-sid="${s.id}"`)}${sel(MOVES, s.movement, `data-sf="movement" data-sid="${s.id}"`)}
@@ -477,13 +539,13 @@ function filmHTML() {
   return `<div class="film">
     ${o.video && o.stale ? `<div class="warnbox">分镜或素材有更新，当前成片不是最新版本，建议重新合成。</div>` : ''}
     ${o.video ? `<video src="${F(o.video)}" controls ${o.cover ? `poster="${F(o.cover)}"` : ''}></video>
-      <div class="info"><span class="stat">时长 ${o.duration}s</span><span class="stat">${o.shots} 个镜头 · ${o.real_shots} 个为 AI 生成视频${o.real_shots < o.shots ? '，其余为动态分镜' : ''}</span>
+      <div class="info"><span class="stat">时长 ${o.duration}s${o.resolution ? ' · ' + o.resolution : ''}${o.size_mb ? ' · ' + o.size_mb + ' MB' : ''}${o.bgm ? ' · 配乐：' + (o.bgm === 'uploaded' ? '已上传' : '自动合成') : ''}</span><span class="stat">${o.shots} 个镜头 · ${o.real_shots} 个为 AI 生成视频${o.real_shots < o.shots ? '，其余为动态分镜' : ''}</span>
       <a class="btn" href="${F(o.video)}" download="${esc(p.title)}.mp4">⬇ 下载 MP4</a><a class="btn" href="${F(o.srt)}" download="${esc(p.title)}.srt">⬇ 字幕 SRT</a></div>`
       : `<div class="empty"><b>还没有成片</b>${p.shots.length ? '分镜已就绪，点击下方「合成成片」即可（没有视频的镜头会自动用首帧做动态分镜）。' : '完成分镜后由剪辑 Agent 拼接、混音、加字幕。'}</div>`}
     <div class="toolbar" style="margin-top:14px">
       <button class="btn pri" data-act="assemble" ${disabled()} ${p.shots.length ? '' : 'hidden'}>${o.video ? '重新合成' : '合成成片'}</button>
       <label class="stat"><input type="checkbox" id="subs" ${S.meta.settings.burn_subtitles ? 'checked' : ''}> 烧录字幕</label>
-      <span class="stat">配乐：${p.bgm ? '已设置' : '无'}</span><button class="btn sm" data-x="bgm">上传配乐</button>${p.bgm ? `<button class="btn sm ghost danger" data-x="bgmDel">移除配乐</button>` : ''}
+      <span class="stat">配乐：${p.bgm ? '已上传' : (S.meta.settings.auto_bgm !== false ? '自动合成环境配乐' : '无')}</span><button class="btn sm" data-x="bgm">上传配乐</button>${p.bgm ? `<button class="btn sm ghost danger" data-x="bgmDel">移除配乐</button>` : ''}
       <span class="stat">${real}/${p.shots.length} 镜已有 AI 视频</span></div>
     ${quick.length ? `<h3 class="sec">图片 / 视频模式生成</h3><div class="qgrid">${quick.map(q => q.kind === 'image' ? `<img src="${F(q.path)}" data-zoom="${F(q.path)}" title="${esc(q.prompt)}">` : `<video src="${F(q.path)}" controls title="${esc(q.prompt)}"></video>`).join('')}</div>` : ''}
   </div>`;
@@ -643,6 +705,9 @@ async function renderSettings() {
     ${row('dialogue_audio', '台词音频', '', 'text', [['tts_drive', 'TTS 配音驱动口型（推荐）'], ['overlay', 'TTS 后期叠加'], ['native', '视频模型原生生成台词']])}
     ${row('keyframe_review', '质检 Agent', '用视觉模型检查首帧与主体一致性，不合格自动重画一次（更贵更慢）', 'checkbox')}
     ${row('burn_subtitles', '烧录字幕', '', 'checkbox')}
+    ${row('auto_bgm', '自动配乐', '未上传配乐时，自动合成一段环境氛围配乐', 'checkbox')}
+    ${row('render_height', '成片分辨率', '', 'text', [['1080', '1080p（高清）'], ['720', '720p（更快）']])}
+    ${row('render_crf', '成片画质 CRF', '越小越清晰，建议 16-20', 'number')}
     ${row('image_workers', '图片并发数', '', 'number')}
     ${row('video_workers', '视频并发数', '注意账号的并发限额', 'number')}
     <div class="toolbar" style="margin-top:20px"><button class="btn pri" id="saveSet">保存</button><button class="btn" id="testSet">测试连接</button><span class="stat" id="testRes"></span></div>
@@ -652,7 +717,7 @@ async function renderSettings() {
     $$('[data-k]').forEach(i => {
       const k = i.dataset.k; let v = i.type === 'checkbox' ? i.checked : i.value;
       if (k.endsWith('_models')) v = v.split(',').map(x => x.trim()).filter(Boolean);
-      if (i.type === 'number') v = +v;
+      if (i.type === 'number' || k === 'render_height') v = +v;
       patch[k] = v;
     });
     await api('POST', '/api/settings', patch); S.meta = await api('GET', '/api/meta'); renderFoot(); toast('已保存');

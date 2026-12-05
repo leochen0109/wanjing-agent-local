@@ -180,43 +180,44 @@ class DashScope:
 
         res = (s.get("video_resolution") or "720P").upper()
         duration = int(max(2, min(15, round(duration))))
-        if model.startswith("happyhorse"):
-            media = []
-            if mode == "i2v" and image:
+        media_api = model.startswith(("wan2.7", "wan3", "happyhorse"))
+        if media_api:
+            # Wan 2.7+/HappyHorse "media" protocol (help.aliyun.com/zh/model-studio/image-to-video-general-api-reference)
+            media: list[dict] = []
+            if mode == "i2v":
+                if not image:
+                    raise DashScopeError("图生视频需要首帧图片")
                 media.append({"type": "first_frame", "url": up(image)})
-            for r in (refs or [])[:9] if mode == "r2v" else []:
-                media.append({"type": "reference_image", "url": up(r)})
+                if audio:
+                    media.append({"type": "driving_audio", "url": up(audio)})
+            elif mode == "r2v":
+                for r in (refs or [])[:9]:
+                    media.append({"type": "reference_image", "url": up(r)})
             payload = {"model": model, "input": {"prompt": prompt},
-                       "parameters": {"resolution": res, "duration": duration, "watermark": bool(s.get("watermark"))}}
+                       "parameters": {"resolution": res, "duration": duration, "prompt_extend": True,
+                                      "watermark": bool(s.get("watermark"))}}
             if media:
                 payload["input"]["media"] = media
+            if negative:
+                payload["input"]["negative_prompt"] = negative[:500]
             if mode != "i2v":
                 payload["parameters"]["ratio"] = ratio
         elif mode == "r2v":
-            key = "reference_image_urls" if model.startswith("wan2.7") else "reference_video_urls"
-            payload = {"model": model, "input": {"prompt": prompt, key: [up(r) for r in (refs or [])[:5]]},
-                       "parameters": {"duration": duration, "audio": True, "shot_type": "single", "ratio": ratio}}
-            if not model.startswith("wan2.7"):
-                payload["parameters"].pop("ratio")
-                payload["parameters"]["size"] = "1280*720" if ratio == "16:9" else "720*1280"
+            payload = {"model": model, "input": {"prompt": prompt, "reference_video_urls": [up(r) for r in (refs or [])[:3]]},
+                       "parameters": {"duration": duration, "size": "1280*720" if ratio == "16:9" else "720*1280"}}
         elif mode == "t2v":
             payload = {"model": model, "input": {"prompt": prompt},
-                       "parameters": {"duration": duration, "ratio": ratio, "watermark": bool(s.get("watermark"))}}
-        else:  # i2v
+                       "parameters": {"duration": duration, "size": "1920*1080" if ratio == "16:9" else "1080*1920"}}
+        else:  # legacy i2v (wan2.6 and earlier)
             if not image:
                 raise DashScopeError("图生视频需要首帧图片")
             payload = {"model": model, "input": {"prompt": prompt, "img_url": up(image)},
-                       "parameters": {"duration": duration, "prompt_extend": True,
-                                      "watermark": bool(s.get("watermark")), "audio": True, "shot_type": "single"}}
-            if model.startswith("wan2.7"):
-                payload["parameters"]["ratio"] = ratio
-            else:
-                payload["parameters"]["resolution"] = res
+                       "parameters": {"duration": duration, "prompt_extend": True, "resolution": res,
+                                      "watermark": bool(s.get("watermark"))}}
             if negative:
                 payload["input"]["negative_prompt"] = negative[:500]
             if audio:
                 payload["input"]["audio_url"] = up(audio)
-                payload["parameters"].pop("audio", None)
         tid = self._create("/api/v1/services/aigc/video-generation/video-synthesis", payload, headers)
         o = self._wait(tid, timeout=1200, interval=8, cancelled=cancelled)
         url = o.get("video_url")

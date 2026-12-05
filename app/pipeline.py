@@ -531,10 +531,11 @@ def assemble(pid: str, subtitles: bool | None = None, progress: Progress = _noop
     p = store.get(pid)
     if not p["shots"]:
         raise RuntimeError("还没有分镜")
-    size = media.frame_size(p["settings"]["aspect"])
+    size = media.frame_size(p["settings"]["aspect"], int(s0.get("render_height") or 1080))
+    crf = int(s0.get("render_crf") or 18)
     d = store.project_dir(pid) / "render"
     d.mkdir(exist_ok=True)
-    clips, srt, t = [], [], 0.0
+    clips, durs, trans, srt_rel, t = [], [], [], [], 0.0
     n = len(p["shots"])
     for i, shot in enumerate(p["shots"]):
         _check(pid)
@@ -574,18 +575,33 @@ def assemble(pid: str, subtitles: bool | None = None, progress: Progress = _noop
         tr = shot.get("transition") or ""
         clip = d / f"clip_{shot['id']}.mp4"
         media.build_clip(video=src, out=clip, size=size, duration=round(dur, 2), voices=voices,
-                         native_volume=native_vol, subtitles=subs,
-                         fade_in=(i == 0 or any(k in tr for k in ("淡入", "叠化", "fade"))),
-                         fade_out=(i == n - 1 or "淡出" in tr))
+                         native_volume=native_vol, subtitles=subs, fade_in=(i == 0), fade_out=(i == n - 1),
+                         crf=max(12, crf - 2))
         clips.append(clip)
-        for txt, st_, en_ in srt_items:
-            srt.append(f"{len(srt)+1}\n{media.srt_time(t + st_)} --> {media.srt_time(t + en_)}\n{txt}\n")
+        durs.append(media.frames_to_sec(media.sec_to_frames(dur)))
+        trans.append(tr if i else "")
+        srt_rel.append(srt_items)
         t += dur
     progress(n, n, "合成成片")
     stamp = time.strftime("%H%M%S")
     final = d / f"final_{stamp}.mp4"
     bgm = store.abspath(pid, p["bgm"]) if p.get("bgm") else None
-    media.concat(clips, final, bgm=bgm if bgm and bgm.exists() else None)
+    bgm_kind = "uploaded" if bgm and bgm.exists() else ""
+    if not bgm_kind and s0.get("auto_bgm", True):
+        tone = ((p.get("script") or {}).get("tone") or "") + ((p.get("script") or {}).get("genre") or "")
+        mood = "tense" if any(k in tone for k in ("悬疑", "紧张", "惊悚", "黑暗", "动作", "tense")) else "calm"
+        bgm = media.ambient_score(d / f"score_{stamp}.wav", t + 3, mood)
+        bgm_kind = f"ambient-{mood}"
+    final, starts = media.concat_xfade(clips, durs, trans, final, bgm=bgm if bgm_kind else None,
+                                       bgm_volume=0.22 if bgm_kind == "uploaded" else 0.16, crf=crf)
+    srt = []
+    for st0, items in zip(starts, srt_rel):
+        for txt, st_, en_ in items:
+            srt.append(f"{len(srt)+1}\n{media.srt_time(st0 + st_)} --> {media.srt_time(st0 + en_)}\n{txt}\n")
+    t = media.probe(final)["duration"] or t
+    v_len, a_len = media.stream_duration(final, "v"), media.stream_duration(final, "a")
+    if abs(v_len - a_len) > 0.3:
+        raise RuntimeError(f"成片校验失败：视频轨 {v_len:.2f}s 与音频轨 {a_len:.2f}s 长度不一致")
     srt_path = d / f"final_{stamp}.srt"
     srt_path.write_text("\n".join(srt), encoding="utf-8")
     cover = d / f"cover_{stamp}.jpg"
@@ -593,7 +609,7 @@ def assemble(pid: str, subtitles: bool | None = None, progress: Progress = _noop
         media.extract_frame(final, cover, at=min(1.0, t / 3))
     except Exception:
         cover = None
-    for old in list(d.glob("final_*")) + list(d.glob("cover_*")):
+    for old in list(d.glob("final_*")) + list(d.glob("cover_*")) + list(d.glob("score_*")):
         if old.stem.split("_")[-1] != stamp:
             try:
                 old.unlink()
@@ -603,7 +619,10 @@ def assemble(pid: str, subtitles: bool | None = None, progress: Progress = _noop
         px["output"] = {"video": store.rel(pid, final), "srt": store.rel(pid, srt_path),
                         "cover": store.rel(pid, cover) if cover else "", "duration": round(t, 1),
                         "stale": False, "made_at": time.time(),
-                        "real_shots": sum(1 for s in px["shots"] if s.get("video_real")), "shots": len(px["shots"])}
+                        "real_shots": sum(1 for s in px["shots"] if s.get("video_real")), "shots": len(px["shots"]),
+                        "resolution": f"{size[0]}x{size[1]}", "bgm": bgm_kind,
+                        "video_track": round(v_len, 2), "audio_track": round(a_len, 2),
+                        "size_mb": round(final.stat().st_size / 1e6, 1)}
         return px["output"]
 
 

@@ -67,6 +67,9 @@ DEFAULTS: dict = {
     "video_workers": 2,
     "watermark": False,
     "burn_subtitles": True,
+    "render_height": 1080,       # final film short side: 720 or 1080
+    "render_crf": 18,            # x264 quality for the final film (lower = better)
+    "auto_bgm": True,            # synthesize an ambient score when no BGM was uploaded
 }
 
 SECRET_KEYS = ("dashscope_api_key", "llm_api_key")

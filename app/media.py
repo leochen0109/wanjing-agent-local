@@ -56,10 +56,38 @@ def probe(path: str | Path) -> dict:
             "width": int(size.group(1)) if size else 0, "height": int(size.group(2)) if size else 0}
 
 
+def sec_to_frames(sec: float) -> int:
+    return max(1, int(round(sec * FPS)))
+
+
+def frames_to_sec(n: int) -> float:
+    return n / FPS
+
+
+def stream_duration(path: str | Path, kind: str = "v") -> float:
+    """Decode one stream and return its real duration (container metadata can lie)."""
+    flags = 0x08000000 if sys.platform == "win32" else 0
+    extra = ["-vf", "scale=32:-2"] if kind == "v" else []
+    p = subprocess.run([ffmpeg(), "-hide_banner", "-threads", "0", "-i", str(path), "-map", f"0:{kind}:0", *extra, "-f", "null", "-"],
+                       capture_output=True, creationflags=flags)
+    times = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", p.stderr.decode("utf-8", "ignore"))
+    if not times:
+        return 0.0
+    h, m, s_ = times[-1]
+    return int(h) * 3600 + int(m) * 60 + float(s_)
+
+
 def wav_duration(path: str | Path) -> float:
+    """Duration of a PCM wav. Streaming TTS writes a placeholder length in the header
+    (0x7FFFFFFF frames), so the data size is derived from the file size instead."""
     try:
         with wave.open(str(path), "rb") as w:
-            return w.getnframes() / float(w.getframerate())
+            rate, ch, sw = w.getframerate(), w.getnchannels(), w.getsampwidth()
+            header_frames = w.getnframes()
+        size = Path(path).stat().st_size
+        by_size = max(0, size - 44) / float(rate * ch * sw)
+        by_header = header_frames / float(rate)
+        return by_header if abs(by_header - by_size) < 0.5 else by_size
     except Exception:
         return probe(path)["duration"]
 
@@ -246,7 +274,8 @@ def subtitle_png(text: str, size: tuple[int, int], out: str | Path) -> Path:
 # ------------------------------------------------------------------ normalise one shot
 def build_clip(*, video: str | Path, out: str | Path, size: tuple[int, int], duration: float,
                voices: list | None = None, native_volume: float = 1.0,
-               subtitles: list | None = None, fade_in: bool = False, fade_out: bool = False) -> Path:
+               subtitles: list | None = None, fade_in: bool = False, fade_out: bool = False,
+               crf: int = 16) -> Path:
     """Scale/crop to size, fixed fps, exact duration (freeze last frame if needed),
     mix native audio + voice tracks [(path, delay_s)], timed subtitle overlays [(png, start, end)] -> uniform mp4."""
     w, h = size
@@ -264,11 +293,11 @@ def build_clip(*, video: str | Path, out: str | Path, size: tuple[int, int], dur
         args += ["-i", vp]
         voice_inputs.append((idx, delay))
         idx += 1
-    pad = max(0.0, duration - vdur)
+    duration = frames_to_sec(sec_to_frames(duration))     # snap to whole frames
+    pad = max(0.0, duration - vdur) + 1.0                  # always pad, then trim exactly
     v = f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={FPS},setsar=1"
-    if pad > 0.04:
-        v += f",tpad=stop_mode=clone:stop_duration={pad:.2f}"
-    v += f",trim=0:{duration:.2f},setpts=PTS-STARTPTS"
+    v += f",tpad=stop_mode=clone:stop_duration={pad:.2f}"
+    v += f",trim=end_frame={sec_to_frames(duration)},setpts=PTS-STARTPTS"
     if fade_in:
         v += ",fade=t=in:st=0:d=0.4"
     if fade_out:
@@ -296,8 +325,8 @@ def build_clip(*, video: str | Path, out: str | Path, size: tuple[int, int], dur
     else:
         alabel = alabels[0]
     args += ["-filter_complex", ";".join(fc), "-map", vlabel, "-map", alabel,
-             "-t", f"{duration:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-             "-r", FPS, "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2", out]
+             "-t", f"{duration:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-pix_fmt", "yuv420p",
+             "-r", FPS, "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2", out]
     run(args)
     return Path(out)
 
@@ -331,6 +360,88 @@ def pad_audio(src: str | Path, out: str | Path, min_sec: float = 3.0, lead: floa
     (Wan driving audio rejects very short clips)."""
     ms = int(lead * 1000)
     run(["-i", src, "-af", f"adelay={ms}|{ms},apad=whole_dur={min_sec:.2f}", "-ac", "1", "-ar", "24000", out])
+    return Path(out)
+
+
+TRANSITIONS = {"叠化": ("fade", 0.6), "淡入": ("fadeblack", 0.6), "淡出": ("fadeblack", 0.6),
+               "黑场": ("fadeblack", 0.6), "闪白": ("fadewhite", 0.4), "划像": ("wipeleft", 0.5)}
+
+
+def transition_spec(name: str) -> tuple[str, float]:
+    for k, v in TRANSITIONS.items():
+        if k in (name or ""):
+            return v
+    return ("fade", 0.04)     # hard cut (one frame)
+
+
+def concat_xfade(clips: list, durations: list[float], transitions: list[str], out: str | Path,
+                 bgm: str | Path | None = None, bgm_volume: float = 0.22, crf: int = 18) -> tuple[Path, list[float]]:
+    """Join uniform clips with real xfade/acrossfade transitions (transitions[i] = into clip i).
+    Returns (path, start time of every clip in the final timeline)."""
+    n = len(clips)
+    if n == 1:
+        p = concat(clips, out, bgm=bgm, bgm_volume=bgm_volume)
+        return p, [0.0]
+    measured = [min(stream_duration(c, "v"), stream_duration(c, "a")) or durations[i] for i, c in enumerate(clips)]
+    durations = [round(min(a, b), 3) for a, b in zip(durations, measured)]
+    args: list = []
+    for c in clips:
+        args += ["-i", c]
+    fc, starts = [], [0.0]
+    vprev, aprev = "[0:v]", "[0:a]"
+    length = durations[0]
+    for i in range(1, n):
+        kind, d = transition_spec(transitions[i])
+        d = max(0.08, min(d, durations[i - 1] / 3, durations[i] / 3))   # >= 2 frames
+        off = max(0.0, length - d)
+        vo, ao = f"[v{i}]", f"[a{i}]"
+        fc.append(f"{vprev}[{i}:v]xfade=transition={kind}:duration={d:.2f}:offset={off:.2f}{vo}")
+        fc.append(f"{aprev}[{i}:a]acrossfade=d={d:.2f}:c1=tri:c2=tri{ao}")
+        starts.append(off)
+        length = off + durations[i]
+        vprev, aprev = vo, ao
+    alabel = aprev
+    if bgm:
+        args += ["-stream_loop", "-1", "-i", bgm]
+        fo = max(0.0, length - 2.5)
+        fc.append(f"[{n}:a]volume={bgm_volume},afade=t=in:d=1.5,afade=t=out:st={fo:.2f}:d=2.5,atrim=0:{length:.2f}[bg]")
+        fc.append(f"{aprev}[bg]amix=inputs=2:duration=first:normalize=0[amix]")
+        alabel = "[amix]"
+    args += ["-filter_complex", ";".join(fc), "-map", vprev, "-map", alabel, "-t", f"{length:.2f}",
+             "-c:v", "libx264", "-preset", "medium", "-crf", str(crf), "-pix_fmt", "yuv420p", "-r", FPS,
+             "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out]
+    run(args)
+    vd, ad = stream_duration(out, "v"), stream_duration(out, "a")
+    if abs(vd - length) > 0.3 or abs(ad - length) > 0.3:
+        # never ship a frozen/truncated picture: fall back to a plain join and report it
+        log = Path(out).with_suffix(".xfade_error.txt")
+        log.write_text(f"xfade output video={vd:.2f}s audio={ad:.2f}s expected={length:.2f}s; fell back to plain concat\n",
+                       encoding="utf-8")
+        p = concat(clips, out, bgm=bgm, bgm_volume=bgm_volume)
+        starts, acc = [], 0.0
+        for dd in durations:
+            starts.append(acc)
+            acc += dd
+        return p, starts
+    return Path(out), starts
+
+
+def ambient_score(out: str | Path, seconds: float, mood: str = "calm") -> Path:
+    """Procedural ambient pad (no copyrighted material): slow evolving chords + soft noise bed."""
+    chords = {"calm": [(220.0, 277.18, 329.63), (196.0, 246.94, 293.66), (174.61, 220.0, 261.63), (196.0, 246.94, 329.63)],
+              "tense": [(110.0, 130.81, 164.81), (103.83, 123.47, 155.56), (98.0, 116.54, 146.83), (110.0, 130.81, 155.56)]}
+    seq = chords.get(mood, chords["calm"])
+    seg = 6.0
+    parts = []
+    for i, ch in enumerate(seq):
+        tone = "+".join(f"0.06*sin(2*PI*{f}*t)*(0.6+0.4*sin(2*PI*0.11*t+{j}))" for j, f in enumerate(ch))
+        parts.append(f"if(between(mod(t,{seg*len(seq)}),{i*seg},{(i+1)*seg}),{tone},0)")
+    expr = "+".join(parts)
+    run(["-f", "lavfi", "-i", f"aevalsrc='{expr}':s=44100:d={seconds:.2f}",
+         "-f", "lavfi", "-i", f"anoisesrc=c=brown:a=0.015:d={seconds:.2f}:r=44100",
+         "-filter_complex", "[0:a]lowpass=f=1800,aecho=0.8:0.85:600|1100:0.35|0.25[p];[1:a]lowpass=f=500[n];"
+         "[p][n]amix=inputs=2:normalize=0,afade=t=in:d=2,aformat=channel_layouts=stereo[a]",
+         "-map", "[a]", "-ac", "2", "-c:a", "pcm_s16le", out])
     return Path(out)
 
 

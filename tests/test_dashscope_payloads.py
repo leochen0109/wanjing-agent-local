@@ -68,21 +68,24 @@ def test_image_with_refs(client):
     assert sum("image" in x for x in content) == 2 and content[-1] == {"text": "画面"}
 
 
-def test_i2v_uploads_local_media_with_resolve_header(client):
+def test_i2v_uses_media_protocol_with_resolve_header(client):
     c, calls, img, tmp = client
     c.video("动作", tmp / "o.mp4", mode="i2v", image=img, audio=img, duration=20, ratio="9:16")
     m, u, _, h, body = next(x for x in calls if x[0] == "POST" and "video-synthesis" in x[1])
     assert h["X-DashScope-OssResourceResolve"] == "enable" and h["X-DashScope-Async"] == "enable"
-    assert body["input"]["img_url"].startswith("oss://") and body["input"]["audio_url"].startswith("oss://")
-    assert body["parameters"]["duration"] == 15 and body["parameters"]["ratio"] == "9:16"
-    assert "audio" not in body["parameters"]
+    media = body["input"]["media"]
+    assert [x["type"] for x in media] == ["first_frame", "driving_audio"]
+    assert all(x["url"].startswith("oss://") for x in media)
+    assert body["parameters"]["duration"] == 15 and "ratio" not in body["parameters"]
 
 
 def test_r2v(client):
     c, calls, img, tmp = client
     c.video("动作", tmp / "o.mp4", mode="r2v", refs=[img, img], duration=5)
     body = next(x[4] for x in calls if x[0] == "POST" and "video-synthesis" in x[1])
-    assert body["model"] == "wan2.7-r2v" and len(body["input"]["reference_image_urls"]) == 2
+    assert body["model"] == "wan2.7-r2v"
+    assert [x["type"] for x in body["input"]["media"]] == ["reference_image", "reference_image"]
+    assert body["parameters"]["ratio"] == "16:9"
 
 
 def test_tts(client):
