@@ -144,8 +144,8 @@ def image_data_uri(path: str | Path, max_side: int = 1024) -> str:
         return f"data:{mime};base64," + base64.b64encode(p.read_bytes()).decode()
 
 
-def vision_json(prompt: str, images: list[str | Path]) -> dict:
+def vision_json(prompt: str, images: list[str | Path], model: str | None = None) -> dict:
     content: list[dict] = [{"type": "image_url", "image_url": {"url": image_data_uri(i)}} for i in images]
     content.append({"type": "text", "text": prompt})
-    r = chat([{"role": "user", "content": content}], vision=True, temperature=0.2)
+    r = chat([{"role": "user", "content": content}], vision=True, temperature=0.2, model=model)
     return parse_json(r["content"])

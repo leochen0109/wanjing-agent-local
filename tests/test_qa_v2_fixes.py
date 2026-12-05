@@ -26,7 +26,7 @@ FIRST = {"visual_quality": 90, "prompt_adherence": 88, "semantic_consistency": 3
 def _patch_judges(monkeypatch, second: dict):
     calls = []
 
-    def fake_vision(prompt, images):
+    def fake_vision(prompt, images, model=None):
         calls.append(prompt)
         return dict(second) if "第二位质检评委" in prompt else dict(FIRST)
     monkeypatch.setattr(qa.llm, "vision_json", fake_vision)
@@ -37,7 +37,7 @@ def test_second_judge_confirms_contradiction(monkeypatch, tmp_path):
     calls = _patch_judges(monkeypatch, {"verdict": "contradiction", "script_conflict": False})
     shot = {"id": "S01", "action": "光束旋转后熄灭", "narration": "灯塔熄了", "duration": 3}
     r = qa.evaluate_shot_video(None, {}, shot, _clip(tmp_path), check_audio=False)
-    assert len(calls) == 2
+    assert len(calls) == 3          # first judge + two confirming models (V2.2)
     assert r["hard_fail"] is True and r["state_contradiction"] is True
     assert qa.v2_status_for(r) == "Failed"
 

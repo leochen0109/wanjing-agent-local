@@ -33,7 +33,7 @@ def test_sample_times_follow_scope():
 def test_persistent_claim_gets_whole_clip_look(monkeypatch, tmp_path):
     seen = {}
 
-    def fake_vision(prompt, images):
+    def fake_vision(prompt, images, model=None):
         seen["prompt"], seen["n"] = prompt, len(images)
         return {"verdict": "contradiction", "problem_frames": [1, 2, 3, 99], "script_conflict": False}
     monkeypatch.setattr(qa.llm, "vision_json", fake_vision)
@@ -49,7 +49,7 @@ def test_first_judge_scope_is_passed_to_second(monkeypatch, tmp_path):
              "contradiction_claim": "前半段灯一直亮", "severe_defect": False, "issues": []}
     prompts = []
 
-    def fake_vision(prompt, images):
+    def fake_vision(prompt, images, model=None):
         prompts.append((prompt, len(images)))
         return {"verdict": "contradiction"} if "第二位质检评委" in prompt else dict(first)
     monkeypatch.setattr(qa.llm, "vision_json", fake_vision)
@@ -149,7 +149,7 @@ def test_timing_conflict_needs_second_look(tmp_path, monkeypatch):
     first = {"visual_quality": 90, "prompt_adherence": 90, "semantic_consistency": 90, "temporal_consistency": 90,
              "state_contradiction": False, "severe_defect": False, "issues": []}
 
-    def fake_vision(prompt, images):
+    def fake_vision(prompt, images, model=None):
         if "旁白在" in prompt:
             return {"state_at_speech": "on"}
         return dict(first)
@@ -158,7 +158,7 @@ def test_timing_conflict_needs_second_look(tmp_path, monkeypatch):
     r = qa.evaluate_shot_video(pid, store.get(pid), shot, store.abspath(pid, shot["video"]), check_audio=True)
     assert r["narration_timing"]["verdict"] == "too_early" and r["hard_fail"] is True
     assert any("旁白" in h for h in r["hard_fail_reasons"])
-    monkeypatch.setattr(qa.llm, "vision_json", lambda p, i: {"state_at_speech": "unclear"} if "旁白在" in p else dict(first))
+    monkeypatch.setattr(qa.llm, "vision_json", lambda p, i, model=None: {"state_at_speech": "unclear"} if "旁白在" in p else dict(first))
     r = qa.evaluate_shot_video(pid, store.get(pid), shot, store.abspath(pid, shot["video"]), check_audio=True)
     assert r["hard_fail"] is False and r["needs_review"] is True
 
@@ -273,7 +273,7 @@ def test_not_a_state_issue_is_scored_not_hard_failed(monkeypatch, tmp_path):
              "state_contradiction": True, "contradiction_scope": "end", "contradiction_claim": "船的航向偏了",
              "severe_defect": False, "issues": []}
     monkeypatch.setattr(qa.llm, "vision_json",
-                        lambda p, i: {"verdict": "not_state"} if "第二位质检评委" in p else dict(first))
+                        lambda p, i, model=None: {"verdict": "not_state"} if "第二位质检评委" in p else dict(first))
     r = qa.evaluate_shot_video(None, {}, {"id": "S03", "action": "渔船冲向暗礁", "duration": 4}, _clip(tmp_path), check_audio=False)
     assert r["hard_fail"] is False and r["needs_review"] is False and r["state_confirmation"]["verdict"] == "not_state"
 
@@ -286,9 +286,25 @@ def test_brightness_measurement_overrides_end_state_judge(tmp_path, monkeypatch)
              "state_contradiction": True, "contradiction_scope": "end", "contradiction_claim": "末帧灯仍亮",
              "severe_defect": False, "issues": []}
     monkeypatch.setattr(qa.llm, "vision_json",
-                        lambda p, i: {"verdict": "contradiction"} if "第二位质检评委" in p else dict(first))
+                        lambda p, i, model=None: {"verdict": "contradiction"} if "第二位质检评委" in p else dict(first))
     shot = store.get(pid)["shots"][0]
     r = qa.evaluate_shot_video(pid, store.get(pid), shot, store.abspath(pid, shot["video"]), check_audio=True)
     assert r["narration_timing"]["verdict"] == "consistent"
     assert r["hard_fail"] is False and r["needs_review"] is True
     assert any("亮度测量" in x for x in r["review_reasons"])
+
+
+def test_two_confirming_models_must_agree():
+    c = qa.combine_confirm_votes
+    assert c([{"verdict": "contradiction"}, {"verdict": "contradiction"}])["verdict"] == "contradiction"
+    assert c([{"verdict": "contradiction"}, {"verdict": "consistent"}])["verdict"] == "split"
+    assert c([{"verdict": "contradiction"}, {"verdict": "unclear", "error": True}])["verdict"] == "split"
+    assert c([{"verdict": "not_state"}, {"verdict": "not_explicit"}])["verdict"] == "not_state"
+    assert c([{"verdict": "consistent"}, {"verdict": "not_state"}])["verdict"] == "consistent"
+
+
+def test_inferred_requirement_cannot_confirm(monkeypatch, tmp_path):
+    monkeypatch.setattr(qa.llm, "vision_json", lambda p, i, model=None: {"verdict": "contradiction", "requirement_explicit": False})
+    r = qa.confirm_state_contradiction(None, {"id": "S11", "action": "晨光洒在灯塔顶部"}, _clip(tmp_path),
+                                       "末帧灯仍亮", tmp_path / "c", scope="end")
+    assert r["verdict"] == "not_state" and {v["verdict"] for v in r["votes"]} == {"not_explicit"}

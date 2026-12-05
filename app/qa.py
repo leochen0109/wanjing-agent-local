@@ -46,7 +46,7 @@ SCRIPT_REVISION = "Script Revision"
 
 # Version of the QA rules, prompts and thresholds. Scores from different versions are never
 # compared directly: older candidates are re-scored first (spec §5.4, R5).
-QA_VERSION = "2.2.1"
+QA_VERSION = "2.2.2"
 
 DEFAULT_WEIGHTS = {
     "visual_quality": 20.0,
@@ -486,7 +486,7 @@ STATE_CONFIRM_PROMPT = """你是独立的第二位质检评委，只负责核实
 
 请独立判断，不要附和这个说法：
 0. 先判断这个说法是否涉及离散状态。离散状态指：灯或光源的亮/灭、物体在场/消失、门的开/关、人物进入/离开、白天/黑夜。表情、动作幅度、方向与航向、距离远近、运镜、构图、光线强弱程度都不是离散状态。如果不涉及（例如表情、动作幅度、方向、远近、运镜、构图），verdict 直接填 "not_state"，其余字段照常填写。
-1. 用一句话写出剧本要求的镜头结束状态（required_end_state）。只写剧本明确要求的，不要脑补。
+1. 用一句话写出剧本要求的镜头结束状态（required_end_state）。只写剧本明确要求的，不要脑补；剧本没有写明的状态不能判为矛盾。
 2. 再写出最后几帧里实际看到的状态（observed_end_state）。
 3. 判断 verdict：
    - "contradiction"：末态明显没有达成，或与要求直接相反（例如要求灯熄灭，最后几帧灯仍明亮发光）。
@@ -495,7 +495,8 @@ STATE_CONFIRM_PROMPT = """你是独立的第二位质检评委，只负责核实
 4. 若剧本自身对结束状态有互相冲突的要求（例如既要求“四周陷入纯粹黑暗”又要求“最后一道闪电劈开夜空”），把 script_conflict 设为 true，并在 conflict_note 里写明冲突点。
 
 只输出合法 JSON：
-{{"required_end_state": "...", "observed_end_state": "...", "verdict": "contradiction|consistent|unclear|not_state",
+{{"required_end_state": "...", "requirement_explicit": true或false（剧本动作或旁白里是否逐字写明了这个状态；靠语境、隐喻或常识推断出来的填 false）,
+  "observed_end_state": "...", "verdict": "contradiction|consistent|unclear|not_state",
   "problem_frames": [出现问题的图序号], "script_conflict": true或false, "conflict_note": "...",
   "evidence": "引用具体第几帧看到了什么"}}"""
 
@@ -507,7 +508,7 @@ STATE_PERSIST_PROMPT = """你是独立的第二位质检评委，只负责核实
 
 请独立判断，不要附和这个说法：
 0. 先判断这个说法是否涉及离散状态。离散状态指：灯或光源的亮/灭、物体在场/消失、门的开/关、人物进入/离开、白天/黑夜。表情、动作幅度、方向与航向、距离远近、运镜、构图、光线强弱程度都不是离散状态。如果不涉及，verdict 直接填 "not_state"，其余字段照常填写。
-1. 用一句话写出剧本要求在整个镜头中保持的状态（required_state）。只写剧本明确要求的，不要脑补。
+1. 用一句话写出剧本要求在整个镜头中保持的状态（required_state）。只写剧本明确要求的，不要脑补；剧本没有写明的状态不能判为矛盾。
 2. 逐张检查，列出违反这个要求的图序号（problem_frames）以及对应时间段（problem_span，例如 "0.2s–2.0s"）。
 3. 判断 verdict：
    - "contradiction"：有连续多帧（或关键时段）明显违反要求，观众会看出矛盾。
@@ -516,7 +517,8 @@ STATE_PERSIST_PROMPT = """你是独立的第二位质检评委，只负责核实
 4. 若剧本自身前后要求互相冲突，把 script_conflict 设为 true，并在 conflict_note 写明。
 
 只输出合法 JSON：
-{{"required_state": "...", "observed_state": "...", "verdict": "contradiction|consistent|unclear|not_state",
+{{"required_state": "...", "requirement_explicit": true或false（剧本动作或旁白里是否逐字写明了这个状态；靠语境、隐喻或常识推断出来的填 false）,
+  "observed_state": "...", "verdict": "contradiction|consistent|unclear|not_state",
   "problem_frames": [出现问题的图序号], "problem_span": "...", "script_conflict": true或false,
   "conflict_note": "...", "evidence": "引用具体第几帧看到了什么"}}"""
 
@@ -555,6 +557,33 @@ def confirm_sample_times(dur: float, scope: str) -> list[float]:
     return out
 
 
+def combine_confirm_votes(votes: list[dict]) -> dict:
+    """Two independent models must both confirm a contradiction before it can hard-fail a shot.
+
+    Measured on the V2 project: one confirming judge flipped between runs on the same clip
+    (S05, S11), and sometimes confirmed a requirement it had inferred rather than read."""
+    vs = [v["verdict"] for v in votes]
+    usable = [v for v in votes if not v.get("error")]
+    if len(usable) >= 2 and all(v["verdict"] == "contradiction" for v in usable):
+        verdict = "contradiction"
+    elif usable and all(v["verdict"] in ("not_state", "not_explicit") for v in usable):
+        verdict = "not_state"
+    elif any(v == "contradiction" for v in vs):
+        verdict = "split"
+    elif "consistent" in vs:
+        verdict = "consistent"
+    else:
+        verdict = "unclear"
+    lead = next((v for v in usable if v["verdict"] == verdict), usable[0] if usable else (votes[0] if votes else {}))
+    out = {k: lead.get(k) for k in ("required_end_state", "required_state", "observed_end_state", "observed_state",
+                                    "problem_frames", "problem_span", "conflict_note", "evidence")}
+    out["verdict"] = verdict
+    out["script_conflict"] = any(bool(v.get("script_conflict")) for v in usable)
+    out["votes"] = [{"model": v.get("model"), "verdict": v.get("verdict"), "evidence": str(v.get("evidence") or "")[:300]}
+                    for v in votes]
+    return out
+
+
 def confirm_state_contradiction(pid: str | None, shot: dict, video_path: str | Path, claim: str,
                                 frames_dir: Path, scope: str | None = None) -> dict:
     """Independent second look before a state contradiction may hard-fail a shot.
@@ -585,18 +614,28 @@ def confirm_state_contradiction(pid: str | None, shot: dict, video_path: str | P
     stamps = "，".join(f"图{i + 1}={t:.2f}s" for i, t in enumerate(used))
     k_end = sum(1 for t in used if t >= dur - 1.5)
     tmpl = STATE_PERSIST_PROMPT if scope == "persistent" else STATE_CONFIRM_PROMPT
-    if pid:
-        check_budget(pid, UNIT_COST_CNY["vlm_qa"], s)
-    res = llm.vision_json(tmpl.format(n=len(frames), stamps=stamps, k_end=k_end, action=shot.get("action", ""),
-                                      speech=speech, claim=claim or "状态与剧本不符"), frames)
-    if pid:
-        record_cost_and_call(pid, UNIT_COST_CNY["vlm_qa"], {
-            "ts": round(time.time(), 3), "request_type": f"vlm_qa_confirm_{scope}",
-            "model": s.get("vl_model", "qwen3-vl-plus"), "shot_id": shot.get("id"), "final_status": "succeeded",
-        })
-    verdict = str(res.get("verdict") or "unclear").strip().lower()
-    res["verdict"] = verdict if verdict in ("contradiction", "consistent", "unclear", "not_state") else "unclear"
-    res["script_conflict"] = bool(res.get("script_conflict"))
+    prompt = tmpl.format(n=len(frames), stamps=stamps, k_end=k_end, action=shot.get("action", ""),
+                         speech=speech, claim=claim or "状态与剧本不符")
+    models = list(dict.fromkeys(s.get("state_confirm_models") or [s.get("vl_model", "qwen3-vl-plus")]))[:2]
+    votes: list[dict] = []
+    for m in models:
+        if pid:
+            check_budget(pid, UNIT_COST_CNY["vlm_qa"], s)
+        try:
+            v = llm.vision_json(prompt, frames, model=m)
+        except Exception as e:  # noqa: BLE001
+            v = {"verdict": "unclear", "evidence": f"评委不可用: {str(e)[:120]}", "error": True}
+        if pid:
+            record_cost_and_call(pid, UNIT_COST_CNY["vlm_qa"], {
+                "ts": round(time.time(), 3), "request_type": f"vlm_qa_confirm_{scope}", "model": m,
+                "shot_id": shot.get("id"), "final_status": "failed" if v.get("error") else "succeeded"})
+        vd = str(v.get("verdict") or "unclear").strip().lower()
+        vd = vd if vd in ("contradiction", "consistent", "unclear", "not_state") else "unclear"
+        if vd == "contradiction" and v.get("requirement_explicit") is False:
+            vd = "not_explicit"          # the "requirement" was inferred, not written in the script
+        v["verdict"], v["model"] = vd, m
+        votes.append(v)
+    res = combine_confirm_votes(votes)
     pf = []
     for x in res.get("problem_frames") or []:
         try:
@@ -935,7 +974,7 @@ def evaluate_shot_video(pid: str | None, project: dict, shot: dict, video_path: 
             issues.append("第二评委认为所指问题不属于离散状态矛盾，按普通扣分处理")
         elif confirm["verdict"] != "contradiction":
             state_contradiction = False
-            review_reasons.append("两位评委对首尾状态是否矛盾意见不一致（复核结论：%s）" % confirm["verdict"])
+            review_reasons.append("评委对首尾状态是否矛盾意见不一致（复核结论：%s）" % confirm["verdict"])
         if confirm.get("script_conflict"):
             issues.append(f"剧本自身对结束状态的要求互相冲突：{confirm.get('conflict_note', '')}")
     # Narration timing for state-change shots (spec §4.1.1): the line must not name the change
